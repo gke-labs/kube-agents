@@ -21,7 +21,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "hack" / "licenses" / "python_notices.py"
 #: Build contexts that cannot reach hack/licenses carry a copy of the script.
-SCRIPT_COPIES = ("examples/inference-replay/replay-proxy/python_notices.py",)
+SCRIPT_COPIES: tuple[str, ...] = ()
 
 
 def _distribution(site: pathlib.Path, name: str, version: str, files: dict[str, str], declared: tuple[str, ...] = (), suffix: str = ".dist-info") -> pathlib.Path:

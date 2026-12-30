@@ -15,6 +15,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -27,9 +28,10 @@ type restartableBus struct {
 	opts server.Options
 	s    *server.Server
 	url  string
-	// hold keeps the port while the server is down, so nothing else can
-	// take it before start (see stop).
-	hold net.Listener
+	// releaseHold closes the port-holding listener, drains any concurrent child
+	// fork/exec that could hold its descriptor before execve, and joins the
+	// accept goroutine so the port is free before start binds it (see stop).
+	releaseHold func()
 }
 
 // freePort is a client port the system says is free, rather than one from
@@ -63,9 +65,9 @@ func startRestartableBus(t *testing.T) *restartableBus {
 
 func (b *restartableBus) start() {
 	b.t.Helper()
-	if b.hold != nil {
-		_ = b.hold.Close()
-		b.hold = nil
+	if b.releaseHold != nil {
+		b.releaseHold()
+		b.releaseHold = nil
 	}
 	o := b.opts
 	s, err := server.NewServer(&o)
@@ -88,21 +90,7 @@ func (b *restartableBus) stop() {
 	b.t.Helper()
 	b.s.Shutdown()
 	b.s.WaitForShutdown()
-	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", b.opts.Port))
-	if err != nil {
-		b.t.Fatalf("hold port %d while the bus is down: %v", b.opts.Port, err)
-	}
-	b.hold = l
-	b.t.Cleanup(func() { _ = l.Close() })
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
+	b.releaseHold = bustest.HoldPort(b.t, b.opts.Port)
 }
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,

@@ -34,6 +34,7 @@ package controller
 // changed variable did.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -42,6 +43,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -80,6 +83,14 @@ const (
 	// ConfigMap cannot hold.
 	reasonPinnedBasesOverLimit = "PinnedBasesOverLimit"
 	pinnedBasesOverLimitMsgFmt = "the pinned bases of %d repositories (spec.integration.repositories[].baseBranch) are %d bytes as ConfigMap %s, past the API server's limit of %d; the credential proxy is not reconciled and keeps the bases it has until baseBranch is removed from repositories"
+	// reasonPinnedBasesConfigMapTakenOver is the Warning event of a
+	// ConfigMap under the reserved name that this PlatformAgent did not
+	// control and the apply made its own (applyPinnedBasesConfigMap). The
+	// operator knows only that it was not the controller: it did not create
+	// the object, or the owner reference it set was removed.
+	reasonPinnedBasesConfigMapTakenOver = "PinnedBasesConfigMapTakenOver"
+	pinnedBasesTakenOverMsgFmt          = "took over ConfigMap %s, which this PlatformAgent did not control (the operator did not create it, or its owner reference was removed): the name is reserved for the pinned base branches, its %s key is overwritten with the operator's list, the PlatformAgent is now its owner, and it is deleted when the last baseBranch is removed"
+	pinnedBasesTakenOverLogMsg          = "took over a ConfigMap this PlatformAgent did not control, under the name reserved for the pinned base branches"
 )
 
 // pinnedBase is one entry of the pinned-bases document.
@@ -147,6 +158,44 @@ func buildPinnedBasesConfigMap(agent *agentv1alpha1.PlatformAgent, document stri
 		},
 		Data: map[string]string{pinnedBasesKey: document},
 	}
+}
+
+// applyPinnedBasesConfigMap applies the pinned-bases ConfigMap as
+// applyManaged does, and says so when the apply took over a ConfigMap already
+// under the reserved name that this PlatformAgent did not control: one the
+// operator did not create, or one whose owner reference was removed. The
+// name is the operator's, so the apply is not withheld. One Warning event on
+// the PlatformAgent and one log line record it, after the apply succeeded and
+// only when the object the server returned is controlled by this
+// PlatformAgent, so neither claims a takeover that did not happen: the API
+// server refuses the apply when the object has another controller owner, and
+// that refusal is returned as it was before. From the next pass the object
+// is controlled, so a takeover is recorded once.
+//
+// The look before the apply is through the reconciler's cached client. A
+// read that misses an object that exists, or fails, loses the record and
+// nothing else: the apply runs either way. A pass that starts before the
+// cache has the takeover's write reads the object as it was and records the
+// same takeover a second time.
+func (r *PlatformAgentReconciler) applyPinnedBasesConfigMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, obj client.Object) error {
+	existing := &corev1.ConfigMap{}
+	foreign := false
+	if err := r.Get(ctx, client.ObjectKeyFromObject(obj), existing); err == nil {
+		foreign = !metav1.IsControlledBy(existing, agent)
+	}
+	if err := r.applyManaged(ctx, agent, obj); err != nil {
+		return err
+	}
+	if !foreign || !metav1.IsControlledBy(obj, agent) {
+		return nil
+	}
+	name := obj.GetNamespace() + "/" + obj.GetName()
+	logf.FromContext(ctx).Info(pinnedBasesTakenOverLogMsg,
+		"configMap", name, "key", pinnedBasesKey, "owner", agent.Namespace+"/"+agent.Name,
+		"keyOverwritten", true, "deletedWithLastBase", true)
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonPinnedBasesConfigMapTakenOver,
+		fmt.Sprintf(pinnedBasesTakenOverMsgFmt, name, pinnedBasesKey))
+	return nil
 }
 
 // pinnedBasesOverLimit is the refusal of a document the ConfigMap cannot

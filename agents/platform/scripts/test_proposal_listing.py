@@ -2138,5 +2138,431 @@ class TimerThread(ListingCase):
         self.assertEqual(self.forge.listed, [])
 
 
+# How many repositories one combined request of the test forge names.
+COMBINED_SIZE = 2
+D = f"fake:{HOST}/acme/d"
+
+
+class CombinedForge(FakeForge):
+    """A forge with a combined request for open proposals, answered from the same memory."""
+
+    batch_sizes = {providers.BATCH_PROPOSALS_OPEN: COMBINED_SIZE}
+
+    def __init__(self):
+        super().__init__()
+        self.asked: list[tuple[tuple[str, ...], str]] = []
+        self.batch_errors: list[Exception] = []
+        self.missing: set[str] = set()
+        self.answer_for: dict[str, object] = {}
+        self.on_batch = None
+        self.queries: list[dict] = []
+
+    def batch_list(self, graphql, repos, query):
+        assert callable(graphql)
+        job = self.budget.current_job() if self.budget is not None else ""
+        self.asked.append((tuple(repos), job))
+        self.queries.append(dict(query))
+        if self.on_batch is not None:
+            self.on_batch(repos)
+        if self.batch_errors:
+            raise self.batch_errors.pop(0)
+        answers = {}
+        for repo in repos:
+            if repo in self.answer_for:
+                answers[repo] = self.answer_for[repo]
+            elif repo in self.missing:
+                answers[repo] = {"missing": True}
+            else:
+                # Filtered on the author by the forge, most rows asked at most.
+                own = [dict(item, author=query["author"]) for item in self.proposals.get(repo, []) if item["author"] == "kube-agents"]
+                answers[repo] = providers.batch_answer(query["shape"], own, query["rows"])
+        return answers
+
+
+class CombinedTransport(FakeTransport):
+    def graphql(self, query, variables=None):
+        raise AssertionError("the fake forge answers a combined request itself")
+
+
+class CombinedCase(ListingCase):
+    def setUp(self):
+        super().setUp()
+        self.forge = CombinedForge()
+        self.forge.login = "kube-agents"
+        self.managed = [A, B, C]
+        self.transport = CombinedTransport
+        self.listing = self.make()
+
+    def make(self, budget=None):
+        self.budget = budget
+        self.forge.budget = budget
+        return ProposalListing(
+            registry=FakeRegistry(self.forge),
+            transport_for=lambda forge, repo: self.transport(forge),
+            managed_repositories=lambda: list(self.managed),
+            budget=budget,
+            clock=self.clock,
+            monotonic=self.clock,
+        )
+
+    def repos_asked(self):
+        return [repos for repos, _ in self.forge.asked]
+
+    def listed(self):
+        return [(repo, page) for repo, page, _ in self.forge.listed]
+
+
+class CombinedRefresh(CombinedCase):
+    def test_a_forge_with_a_combined_request_is_asked_several_repositories_a_request_and_none_one_by_one(self):
+        self.forge.proposals["acme/a"] = [proposal(1), proposal(2, author="alice")]
+        self.forge.proposals["acme/c"] = [proposal(7, updated="2026-12-02T00:00:00Z")]
+        self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(self.repos_asked(), [("acme/a", "acme/b"), ("acme/c",)])
+        self.assertEqual(self.listed(), [])
+        self.assertEqual(self.forge.queries[0], {"shape": "proposals-open", "rows": 20, "author": "kube-agents"})
+        answers = self.answers()
+        self.assertEqual([answers[key]["state"] for key in (A, B, C)], ["listed"] * 3)
+        self.assertEqual(
+            answers[A]["proposals"],
+            [{"number": 1, "source": "agent/fix", "sourceRepo": "acme/a", "labels": ["risk:low"], "updated": "2026-12-01T00:00:00Z"}],
+        )
+        self.assertEqual(answers[B]["proposals"], [])
+        self.assertEqual([row["number"] for row in answers[C]["proposals"]], [7])
+        self.assertEqual((answers[A]["login"], answers[A]["readAt"]), ("kube-agents", "2027-01-15T08:00:00Z"))
+        self.assertIsNone(self.listing._pending)
+        self.assertEqual(self.listing.connection(A), (vcs_readings.CONNECTION_OK, START))
+
+    def test_a_repository_that_answers_as_many_rows_as_were_asked_is_listed_to_its_end_in_the_same_pass(self):
+        self.forge.proposals["acme/a"] = [proposal(n) for n in range(1, 26)]
+        self.forge.proposals["acme/b"] = [proposal(n) for n in range(1, 20)]
+        self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(self.repos_asked(), [("acme/a", "acme/b"), ("acme/c",)])
+        # Only the repository that may hold more is listed on its own.
+        self.assertEqual(self.listed(), [("acme/a", 1)])
+        answers = self.answers()
+        self.assertEqual(len(answers[A]["proposals"]), 25)
+        self.assertEqual(len(answers[B]["proposals"]), 19)
+
+    def test_a_repository_the_combined_request_has_no_answer_for_is_ended_by_its_own_listing(self):
+        self.forge.proposals["acme/b"] = [proposal(3)]
+        self.forge.missing.add("acme/a")
+        self.forge.errors["acme/a"] = [refusal("FORGE_NOT_FOUND", 404)]
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING"):
+            self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(self.listed(), [("acme/a", 1)])
+        answers = self.answers()
+        self.assertEqual((answers[A]["state"], answers[A]["reason"]), ("none", "not_found"))
+        self.assertEqual([row["number"] for row in answers[B]["proposals"]], [3])
+        self.assertEqual(answers[C]["state"], "listed")
+
+    def test_a_refused_combined_request_lists_the_forge_s_repositories_one_by_one_for_that_pass_only(self):
+        self.forge.proposals["acme/c"] = [proposal(5)]
+        self.forge.batch_errors = [refusal("FORGE_CALL_FAILED", 502)]
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING") as logs:
+            self.assertIsNone(self.listing.run_pass())
+        # One refused request, not one for each chunk; then every repository on its own.
+        self.assertEqual(self.repos_asked(), [("acme/a", "acme/b")])
+        self.assertEqual(self.listed(), [("acme/a", 1), ("acme/b", 1), ("acme/c", 1)])
+        self.assertEqual([self.answers()[key]["state"] for key in (A, B, C)], ["listed"] * 3)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(f"the combined request to {HOST} failed type=WorkspaceError code=FORGE_CALL_FAILED", logs.output[0])
+        # The next pass asks the combined request again.
+        self.clock.now += 600
+        self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(self.repos_asked()[1:], [("acme/a", "acme/b"), ("acme/c",)])
+        self.assertEqual(len(self.forge.listed), 3)
+
+    def test_a_rate_limited_combined_request_stops_the_run_and_nothing_else_is_asked(self):
+        self.managed = [A, B, C, D]
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.forge.proposals["acme/c"] = [proposal(9)]
+        self.assertIsNone(self.listing.run_pass())
+        self.clock.now += 600
+        self.forge.asked.clear()
+        self.forge.proposals["acme/a"] = [proposal(1), proposal(2)]
+        self.forge.proposals["acme/c"] = []
+
+        def refuse_second(repos):
+            if len(self.forge.asked) == 2:
+                raise refusal("FORGE_RATE_LIMITED", 429)
+
+        self.forge.on_batch = refuse_second
+        retry_at = self.listing.run_pass()
+        self.assertEqual(retry_at, self.clock.now + proposal_listing.HELD_RETRY_SECONDS)
+        # The refused request is not sent again in the run, and no repository is listed on its own.
+        self.assertEqual(self.repos_asked(), [("acme/a", "acme/b"), ("acme/c", "acme/d")])
+        self.assertEqual(self.listed(), [])
+        answers = self.answers()
+        self.assertEqual([row["number"] for row in answers[A]["proposals"]], [1, 2])
+        # The refused chunk stays as it was: its rows, its read time, no failure.
+        self.assertEqual(([row["number"] for row in answers[C]["proposals"]], answers[C]["age"]), ([9], 600))
+        self.assertNotIn("failures", answers[C])
+        self.assertEqual(list(self.listing._pending), [C, D])
+        # When the pass goes on, only the repositories still pending are asked.
+        self.clock.now = retry_at
+        self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(self.repos_asked()[2:], [("acme/c", "acme/d")])
+        self.assertEqual(self.answers()[C]["proposals"], [])
+
+    def test_a_combined_request_the_budget_holds_returns_the_budget_s_retry_time(self):
+        self.forge.batch_errors = [forge_budget.held(START + 5000)]
+        self.assertEqual(self.listing.run_pass(), START + 5000)
+        self.assertEqual((len(self.forge.asked), self.listed()), (1, []))
+        self.assertEqual(self.answers()[A]["reason"], "never_listed")
+        self.assertEqual(list(self.listing._pending), [A, B, C])
+
+    def test_a_read_transport_with_no_combined_request_lists_one_by_one(self):
+        self.transport = FakeTransport
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING") as logs:
+            self.assertIsNone(self.listing.run_pass())
+        self.assertEqual((self.forge.asked, self.listed()), ([], [("acme/a", 1), ("acme/b", 1), ("acme/c", 1)]))
+        self.assertIn("type=ForgeUnsupported", logs.output[0])
+
+    def test_an_answer_that_is_not_the_promised_shape_is_never_stored_and_ends_the_combined_requests_of_the_pass(self):
+        self.forge.proposals["acme/a"] = [proposal(1)]
+        self.forge.proposals["acme/b"] = [proposal(2)]
+        self.forge.answer_for["acme/a"] = {"proposals": [{"number": "1"}], "complete": True}
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING") as logs:
+            self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(self.repos_asked(), [("acme/a", "acme/b")])
+        # B was answered whole and is not asked again; A and C are listed on their own.
+        self.assertEqual(self.listed(), [("acme/a", 1), ("acme/c", 1)])
+        self.assertEqual([row["number"] for row in self.answers()[A]["proposals"]], [1])
+        self.assertEqual([row["number"] for row in self.answers()[B]["proposals"]], [2])
+        self.assertIn("type=_CombinedUnreadable", logs.output[0])
+
+    def test_a_row_another_account_authored_is_not_kept(self):
+        self.forge.answer_for["acme/a"] = {
+            "proposals": [dict(proposal(1), author="Kube-Agents"), dict(proposal(2), author="alice")],
+            "complete": True,
+        }
+        self.listing.run_pass()
+        self.assertEqual([row["number"] for row in self.answers()[A]["proposals"]], [1])
+
+    def test_a_proposal_the_broker_opens_while_a_combined_request_is_in_flight_is_kept_with_its_answer(self):
+        self.forge.on_batch = lambda repos: "acme/a" in repos and self.listing.opened(self.forge, "acme/a", proposal(4))
+        self.assertIsNone(self.listing.run_pass())
+        self.assertEqual([row["number"] for row in self.answers()[A]["proposals"]], [4])
+        self.assertIsNone(self.listing._entries[A].opened)
+
+    def test_a_listing_walk_a_hold_stopped_goes_on_from_its_page_before_any_combined_request(self):
+        self.forge.proposals["acme/a"] = [proposal(n) for n in range(1, 151)]
+        self.forge.proposals["acme/b"] = [proposal(1)]
+        pages = []
+
+        def hold_page_two(repo):
+            pages.append(self.forge.listed[-1][1])
+            if pages == [1, 2]:
+                raise refusal("FORGE_RATE_LIMITED", 429)
+
+        self.forge.on_list = hold_page_two
+        retry_at = self.listing.run_pass()
+        self.assertIsNotNone(retry_at)
+        self.assertEqual((self.repos_asked(), self.listed()), ([("acme/a", "acme/b")], [("acme/a", 1), ("acme/a", 2)]))
+        self.assertEqual(list(self.listing._pending), [A, C])
+        self.clock.now = retry_at
+        self.assertIsNone(self.listing.run_pass())
+        # Page 2 again, never page 1, and no combined request names the repository meanwhile.
+        self.assertEqual(self.listed()[2:], [("acme/a", 2)])
+        self.assertEqual(self.repos_asked()[1:], [("acme/c",)])
+        self.assertEqual(len(self.answers()[A]["proposals"]), 150)
+        self.assertEqual(self.answers()[A]["readAt"], "2027-01-15T08:00:00Z")
+
+    def test_a_combined_request_is_counted_under_the_listing_s_job_after_the_first_pass(self):
+        self.listing = self.make(ForgeBudget(clock=self.clock))
+        self.listing.run_pass()
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertEqual({job for _, job in self.forge.asked[2:]}, {forge_budget.JOB_PROPOSAL_LISTING})
+        self.assertEqual(len(self.forge.asked), 4)
+
+    def report(self, remaining):
+        for key in self.managed:
+            self.budget.observe(
+                forge_budget.quota_key(self.forge, key.split("/", 1)[1]),
+                "fake",
+                SimpleNamespace(limit=5000, remaining=remaining, reset_at=self.clock.now + 3600),
+            )
+
+    def test_a_combined_request_names_no_job_only_when_every_repository_in_it_is_on_its_first_refresh(self):
+        self.listing = self.make(ForgeBudget(self.clock, calls_per_window=5000, monotonic=self.clock))
+        self.managed = [A, B]
+        self.report(remaining=4000)
+        self.listing.run_pass()
+        self.assertEqual(self.forge.asked, [(("acme/a", "acme/b"), forge_budget.JOB_NONE)])
+        # A repository that joins is on its first refresh; the one asked with it is not.
+        self.managed = [A, C, D]
+        self.clock.now += 600
+        self.report(remaining=4000)
+        self.listing.run_pass()
+        self.assertEqual(
+            self.forge.asked[1:],
+            [(("acme/a", "acme/c"), forge_budget.JOB_PROPOSAL_LISTING), (("acme/d",), forge_budget.JOB_NONE)],
+        )
+
+    def test_a_first_combined_request_is_the_listing_s_job_while_the_forge_reports_no_more_than_the_reserve(self):
+        self.listing = self.make(ForgeBudget(self.clock, calls_per_window=5000, monotonic=self.clock))
+        self.managed = [A, B]
+        self.listing.run_pass()
+        self.assertEqual([job for _, job in self.forge.asked], [forge_budget.JOB_PROPOSAL_LISTING])
+
+    def test_a_credential_that_cannot_name_itself_sends_no_combined_request(self):
+        self.forge.login = ""
+        with self.assertLogs(proposal_listing.LOGGER, level="INFO") as logs:
+            self.assertIsNone(self.listing.run_pass())
+        self.assertEqual((self.forge.asked, self.listed(), self.forge.whoami_calls), ([], [], 1))
+        self.assertEqual([self.answers()[key]["reason"] for key in (A, B, C)], ["read_failed"] * 3)
+        # The combined request writes no line of its own for it.
+        self.assertFalse([line for line in logs.output if "combined request" in line])
+
+    def test_a_credential_that_cannot_name_itself_is_logged_once_a_pass_on_a_forge_with_a_combined_request(self):
+        # As on a forge with none: one warning a pass, for the first
+        # repository on the credential, and one identity call a pass.
+        self.forge.login = ""
+        for failures in (1, 2):
+            with self.assertLogs(proposal_listing.LOGGER, level="WARNING") as logs:
+                self.assertIsNone(self.listing.run_pass())
+            self.assertEqual(len(logs.output), 1, logs.output)
+            self.assertIn(f"{A} was not refreshed type=IdentityUnknown code=FORGE_IDENTITY_UNKNOWN failures={failures}", logs.output[0])
+            self.assertEqual((self.forge.asked, self.listed(), self.forge.whoami_calls), ([], [], failures))
+            self.assertEqual([self.answers()[key]["failures"] for key in (A, B, C)], [failures] * 3)
+            self.assertIsNone(self.listing._pending)
+            self.clock.now += 600
+
+    def test_a_forge_s_repositories_on_two_credentials_are_never_named_in_one_combined_request(self):
+        self.forge.quota_scope = lambda repo: repo.split("/")[0]
+        other = f"fake:{HOST}/beta/a"
+        self.managed = [A, other]
+        self.forge.proposals["beta/a"] = [proposal(8)]
+        self.assertIsNone(self.listing.run_pass())
+        # Two fit one request; they are on two credentials, so each has its own.
+        self.assertEqual(self.repos_asked(), [("acme/a",), ("beta/a",)])
+        # Each credential is asked who it is.
+        self.assertEqual(self.forge.whoami_calls, 2)
+        self.assertEqual([row["number"] for row in self.answers()[other]["proposals"]], [8])
+
+    def test_the_same_row_read_to_the_second_and_to_the_millisecond_is_no_change(self):
+        # The combined request dates a row to the second; the listing, which
+        # the repository takes when the combined request fails, to the millisecond.
+        self.forge.proposals["acme/a"] = [proposal(1, updated="2026-12-01T10:20:30Z")]
+        self.listing.run_pass()
+        before = self.listing.signal(A, 3600)
+        self.forge.proposals["acme/a"] = [proposal(1, updated="2026-12-01T10:20:30.456Z")]
+        self.forge.batch_errors = [refusal("FORGE_CALL_FAILED", 502)]
+        self.clock.now += 600
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING"):
+            self.listing.run_pass()
+        self.assertEqual(self.listed(), [("acme/a", 1), ("acme/b", 1), ("acme/c", 1)])
+        self.assertEqual(self.listing.signal(A, 3600), before)
+        self.assertEqual(before.rows, frozenset({(1, "2026-12-01T10:20:30Z")}))
+        # A later second is a change.
+        self.forge.proposals["acme/a"] = [proposal(1, updated="2026-12-01T10:20:31Z")]
+        self.clock.now += 600
+        self.listing.run_pass()
+        self.assertNotEqual(self.listing.signal(A, 3600), before)
+
+
+
+GITLAB_HOST = "gitlab.com"
+GITLAB_INFRA, GITLAB_GONE = (f"gitlab:{GITLAB_HOST}/acme/{name}" for name in ("infra", "gone"))
+
+
+class CombinedOnGitLab(unittest.TestCase):
+    """The refresh through the GitLab adapter itself: its combined request, and its listing as the fallback."""
+
+    def setUp(self):
+        # Through the `providers` surface, as the broker builds it.
+        adapter = next(cls for cls in providers.AVAILABLE if cls.name == "gitlab")
+        (self.forge,) = adapter.for_config(
+            {"forges": [{"provider": "gitlab", "host": GITLAB_HOST, "token_path": "/var/run/forge/token", "allowed_paths": []}]}
+        )
+        self.clock = Clock()
+        self.sent = []
+        self.rest = []
+        self.graphql_answers = []
+        case = self
+
+        class Transport:
+            def whoami(self):
+                return "kube-agents"
+
+            def graphql(self, document, variables):
+                case.sent.append((document, variables))
+                answer = case.graphql_answers.pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            def api(self, method, path, **kwargs):
+                case.rest.append(path)
+                if "gone" in path:
+                    raise refusal("FORGE_NOT_FOUND", 404)
+                return [
+                    {
+                        "iid": 3,
+                        "state": "opened",
+                        "author": {"username": "kube-agents"},
+                        "labels": ["risk:low"],
+                        "source_branch": "agent/fix",
+                        "source_project_id": 1001,
+                        "target_project_id": 1001,
+                        "updated_at": "2026-10-02T00:00:00.000Z",
+                    }
+                ]
+
+        registry = SimpleNamespace(resolve=lambda locator: (self.forge, str(locator).partition("/")[2]))
+        self.listing = ProposalListing(
+            registry=registry,
+            transport_for=lambda forge, repo: Transport(),
+            managed_repositories=lambda: [GITLAB_INFRA, GITLAB_GONE],
+            clock=self.clock,
+            monotonic=self.clock,
+        )
+
+    def answers(self):
+        return {item["repository"]: item for item in self.listing.read()["repositories"]}
+
+    def test_one_combined_request_lists_the_projects_and_a_null_project_is_ended_by_its_own_listing(self):
+        node = {
+            "iid": "3",
+            "updatedAt": "2026-10-02T00:00:00Z",
+            "sourceBranch": "agent/fix",
+            "sourceProjectId": "gid://gitlab/Project/1001",
+            "targetProjectId": "gid://gitlab/Project/1001",
+            "labels": {"nodes": [{"title": "risk:low"}]},
+        }
+        # Sorted, the pass asks acme/gone first (r0), then acme/infra (r1).
+        self.graphql_answers = [{"r0": None, "r1": {"mergeRequests": {"nodes": [node]}}}]
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING"):
+            self.assertIsNone(self.listing.run_pass())
+        self.assertEqual(len(self.sent), 1)
+        document, variables = self.sent[0]
+        self.assertIn("mergeRequests(state: opened, authorUsername: $author", document)
+        self.assertEqual(
+            variables, {"author": "kube-agents", "rows": 20, "r0": "acme/gone", "r1": "acme/infra"}
+        )
+        # Only the project GitLab answered null for cost a call of its own.
+        self.assertEqual(len(self.rest), 1)
+        self.assertIn("gone", self.rest[0])
+        answers = self.answers()
+        # With two repositories none may be counted at its last known rows, so it answers unknown.
+        self.assertEqual((answers[GITLAB_GONE]["state"], answers[GITLAB_GONE]["reason"]), ("unknown", "not_found"))
+        combined = answers[GITLAB_INFRA]["proposals"]
+        self.assertEqual(
+            combined,
+            [{"number": 3, "source": "agent/fix", "sourceRepo": "acme/infra", "labels": ["risk:low"], "updated": "2026-10-02T00:00:00Z"}],
+        )
+        before = self.listing.signal(GITLAB_INFRA, 3600)
+        # The next pass's combined request is refused, so the listing reads the
+        # same merge request: the same row, dated to the millisecond, and no change.
+        self.graphql_answers = [refusal("FORGE_CALL_FAILED", 502)]
+        self.clock.now += 600
+        with self.assertLogs(proposal_listing.LOGGER, level="WARNING"):
+            self.assertIsNone(self.listing.run_pass())
+        listed = self.answers()[GITLAB_INFRA]["proposals"]
+        self.assertEqual(listed, [dict(combined[0], updated="2026-10-02T00:00:00.000Z")])
+        self.assertEqual(self.listing.signal(GITLAB_INFRA, 3600), before)
+
+
 if __name__ == "__main__":
     unittest.main()

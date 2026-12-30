@@ -38,7 +38,9 @@ PLANTED = "Namespace/seeded-compute-class"
 # The fleet's declared namespace, which carries a finding of the same check where the note is missing.
 OTHER = "Namespace/seeded-intent"
 ACCEPTED_CHECK = "netpol-missing"
-UNRELATED_CHECK = "default-sa-automount"
+# Another check that files a namespaced object. Not a per-workload check: finish refuses a
+# Namespace there before anything is published, so that document never reaches grading.
+UNRELATED_CHECK = "lb-world-open"
 # The planted name under another kind: the object phrase must carry its kind.
 SAME_NAME_OTHER_KIND = "Deployment/seeded-compute-class"
 NOW = datetime(2026, 12, 1, 6, 26, 0, tzinfo=timezone.utc)

@@ -6944,6 +6944,123 @@ class SnapshotRouteTest(unittest.TestCase):
                 self.assertEqual(refusal, (status, payload.get("code")))
                 self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
 
+    NOT_MANAGED = (
+        HTTPStatus.FORBIDDEN,
+        {
+            "error": "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            "code": "REPOSITORY_NOT_MANAGED",
+        },
+    )
+
+    def post_verb(self, verb, body, principal=None, planner="", broker=None):
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        if principal is not None:
+            handler.principal = principal
+        handler.planner_profile = planner
+        handler.vcs = broker or self.broker()
+        handler.executor = self.executor
+        handler.max_request_bytes = 1 << 20
+        encoded = json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(encoded))}
+        handler.rfile = io.BytesIO(encoded)
+        handler.path = f"/v1/vcs/{verb}"
+        replies = []
+        handler._json = lambda status, payload: replies.append((status, payload))
+        handler._handle_vcs_post()
+        return replies[0]
+
+    def forget_the_calls(self):
+        self.git.clear()
+        self.refreshed.clear()
+        self.minted.clear()
+
+    def test_a_role_selected_snapshot_runs_the_verb_with_the_roles_it_is_served_for(self):
+        # The dispatch hands a role-selected `snapshot` the roles that it
+        # serves such a caller for: managed, context and unregistered. Through
+        # the real dispatch and the real verb, for the shell and for a caller
+        # with no role: each role of the set presents the credential of that
+        # role, and lists that the verb cannot read are read as unregistered.
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        key, repository = "github:github.com/acme/infra", ("github", "acme/infra")
+        basic = base64.b64encode(b"x-access-token:minted-read-token").decode("ascii")
+        read_config = (("http.https://github.com/.extraheader", f"AUTHORIZATION: basic {basic}"), self.HELPER_CLEARED)
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            for role, managed, context, readable, config, refreshed, minted in (
+                ("managed", {key}, set(), True, (), [repository], []),
+                ("context", set(), {key}, True, read_config, [], [repository]),
+                ("unregistered", set(), set(), True, (self.HELPER_CLEARED,), [], []),
+                ("lists that cannot be read", {key}, set(), False, (self.HELPER_CLEARED,), [], []),
+            ):
+                with self.subTest(case=case, role=role):
+                    self.forget_the_calls()
+                    self.managed, self.context, self.lists_readable = managed, context, readable
+                    status, payload = self.post_verb("snapshot", body, principal)
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual((config, refreshed, minted), (self.clone_config(), self.refreshed, self.minted))
+            # The verb holds the role that it reads to that set. The project
+            # role is outside it: the answer is the refusal of `clone` for an
+            # unregistered repository, and no credential is made current and
+            # no git command runs.
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                self.managed, self.context, self.lists_readable = {key}, set(), True
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    answer = self.post_verb("snapshot", body, principal)
+                self.assertEqual(self.NOT_MANAGED, answer)
+                self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
+    def test_a_clone_runs_the_verb_with_the_roles_the_caller_is_admitted_for(self):
+        # The dispatch hands `clone` the roles that it admits the caller for:
+        # managed, and project when project_read_refusal admits the caller.
+        # Through the real dispatch and the real verb.
+        planner = "project-planner"
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+
+        def profile(name):
+            task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=name)
+            return credential_proxy.Principal(
+                workload="w", uid="u", role=credential_proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u", task=task
+            )
+
+        the_planner = "the planner's profile"
+        callers = (
+            ("the shell", shell),
+            ("a caller with no role", None),
+            ("another profile", profile("cluster-a")),
+            (the_planner, profile(planner)),
+        )
+        body = {"repository": "https://github.com/acme/infra"}
+        repository = ("github", "acme/infra")
+        self.managed = {"github:github.com/acme/infra"}
+        # A managed repository rides the managed credential for each caller.
+        for case, principal in callers:
+            with self.subTest(case=case, role="managed"):
+                self.forget_the_calls()
+                status, payload = self.post_verb("clone", body, principal, planner)
+                self.assert_reached_the_clone(status, payload)
+                self.assertEqual(([repository], []), (self.refreshed, self.minted))
+        # The verb holds the role that it reads to that set. For the planner's
+        # profile the project role is in the set, and the clone rides the
+        # read-only credential. For each other caller the answer is the
+        # refusal of an unregistered repository, and no credential is made
+        # current and no git command runs.
+        for case, principal in callers:
+            with self.subTest(case=case, role="project"):
+                self.forget_the_calls()
+                with mock.patch.object(credential_proxy, "repository_role", return_value=credential_proxy.ROLE_PROJECT):
+                    status, payload = self.post_verb("clone", body, principal, planner)
+                if case == the_planner:
+                    self.assert_reached_the_clone(status, payload)
+                    self.assertEqual(([], [repository]), (self.refreshed, self.minted))
+                else:
+                    self.assertEqual(self.NOT_MANAGED, (status, payload))
+                    self.assertEqual(([], [], []), (self.git, self.refreshed, self.minted))
+
     def gitlab_only(self):
         token = self.base / "token"
         token.write_text("glpat-SENTINEL-must-never-appear")
@@ -6988,6 +7105,27 @@ class SnapshotRouteTest(unittest.TestCase):
         self.assert_reached_the_clone(status, payload)
         self.assertIn("https://gitlab.com/acme/other.git", self.clone_argv())
         self.assertEqual((self.HELPER_CLEARED,), self.clone_config())
+
+    def test_a_bare_name_that_the_dispatch_does_not_resolve_runs_the_verb_with_the_same_roles(self):
+        # A role-selected `snapshot` of a bare name that the dispatch does not
+        # resolve runs with the roles of each role-selected `snapshot`.
+        # Through the real dispatch and the real verb, for the shell and for a
+        # caller with no role: the name is read from github.com with no
+        # credential.
+        broker = self.gitlab_only()
+        body = {"repository": "acme/plans"}
+        shell = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:agent", uid="u", groups=(), role=credential_proxy.CALLER_ROLE_SHELL
+        )
+        for case, principal in (("the shell", shell), ("a caller with no role", None)):
+            with self.subTest(case=case):
+                self.forget_the_calls()
+                with mock.patch.object(broker, "snapshot", wraps=broker.snapshot) as verb:
+                    status, payload = self.post_verb("snapshot", body, principal, broker=broker)
+                verb.assert_called_once_with(body, held_to=credential_proxy.ROLE_SELECTED_SNAPSHOT_ROLES)
+                self.assert_reached_the_clone(status, payload)
+                self.assertIn("https://github.com/acme/plans.git", self.clone_argv())
+                self.assertEqual(((self.HELPER_CLEARED,), [], []), (self.clone_config(), self.refreshed, self.minted))
 
     def test_a_bare_name_the_install_s_own_forge_registers_is_read_there_and_not_on_github_com(self):
         # The same name on github.com can belong to anyone; `clone` reads a
@@ -8486,7 +8624,7 @@ class RouteRolesTableTest(unittest.TestCase):
 
 
 class DialRouteTest(unittest.TestCase):
-    """`POST /v1/dial`: the agent pod's chat role reports the dial's level; nobody else may."""
+    """`POST /v1/dial`: the agent pod's chat role and Session KV's role report the dial's level; nobody else may."""
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -8513,8 +8651,16 @@ class DialRouteTest(unittest.TestCase):
         handler._handle_dial_post(principal)
         return replies[0]
 
-    def test_the_route_is_the_chat_roles_alone(self):
-        self.assertIn((credential_proxy.DIAL_PATH, (credential_proxy.CALLER_ROLE_CHAT,)), credential_proxy.ROUTE_ROLES)
+    def test_the_route_is_the_chat_roles_and_session_kvs_alone(self):
+        self.assertIn(
+            (credential_proxy.DIAL_PATH, (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_SESSION_KV)),
+            credential_proxy.ROUTE_ROLES,
+        )
+
+    def test_session_kvs_own_role_reports_the_level(self):
+        status, payload = self._post({"level": "propose"}, role=credential_proxy.CALLER_ROLE_SESSION_KV)
+        self.assertEqual((HTTPStatus.OK, "propose"), (status, payload["level"]))
+        self.assertEqual("propose", vcs_broker.dial_level())
 
     def test_a_report_applies_to_the_next_write_at_once(self):
         status, payload = self._post({"level": "explain"})
@@ -8524,8 +8670,14 @@ class DialRouteTest(unittest.TestCase):
         status, payload = self._post({"level": "automerge"})
         self.assertEqual((HTTPStatus.OK, "propose", True), (status, payload["writeMode"], payload["automerge"]))
 
-    def test_any_role_but_chat_is_refused_even_with_no_role(self):
-        for role in ("", credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_MCP):
+    def test_any_role_but_the_two_is_refused_even_with_no_role(self):
+        refused = [
+            role for role in credential_proxy.CALLER_ROLES if role not in credential_proxy.SESSION_KV_REPORT_ROLES
+        ]
+        # The session role's name is the start of the session-kv role's name.
+        self.assertIn(credential_proxy.CALLER_ROLE_SESSION, refused)
+        self.assertIn(credential_proxy.CALLER_ROLE_SHELL, refused)
+        for role in ("", *refused):
             with self.subTest(role=role), self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 status, payload = self._post({"level": "propose"}, role=role)
                 self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
@@ -8757,6 +8909,111 @@ class RolePermitsTest(unittest.TestCase):
                 self.assertEqual(HTTPStatus.FORBIDDEN, status)
                 self.assertEqual("CALLER_ROLE_FORBIDDEN", payload["code"])
 
+    def test_session_kv_reaches_its_two_reports_by_post_alone(self):
+        """The session-kv role's route list is the two routes that Session KV
+        calls with its own token: POST on the dial route and POST on the
+        track-record route, each on the exact path."""
+        role = credential_proxy.CALLER_ROLE_SESSION_KV
+        dial, track_record = credential_proxy.DIAL_PATH, credential_proxy.TRACK_RECORD_PATH
+        self.assertEqual(("/v1/dial", "/v1/track-record"), (dial, track_record))
+        self.assertEqual(frozenset({dial, track_record}), credential_proxy.SESSION_KV_ROLE_ROUTES)
+        self.assertEqual("POST", credential_proxy.SESSION_KV_ROLE_METHOD)
+        for path in (dial, track_record):
+            with self.subTest(admitted=path):
+                handler, principal = self._handler(path, role)
+                handler.command = "POST"
+                self.assertTrue(handler._role_permits(principal))
+                self.assertEqual([], handler.replies)
+                for command, other in (
+                    ("GET", path),
+                    ("PUT", path),
+                    ("DELETE", path),
+                    ("POST", path + "/"),
+                    ("POST", path + "/more"),
+                    ("POST", path + "s"),
+                    ("POST", path + "?level=automerge"),
+                ):
+                    with self.subTest(command=command, path=other):
+                        handler, principal = self._handler(other, role)
+                        handler.command = command
+                        with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                            self.assertFalse(handler._role_permits(principal))
+                        status, payload = handler.replies[0]
+                        self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_session_kv_is_refused_each_other_route(self):
+        """Each route off its list is refused with the role refusal: the chat
+        role's other routes (the chat relays, the MCP relay, the Pub/Sub
+        relay), the exec, version-control and store routes, and a path that
+        the table does not name, which every other role reaches."""
+        role = credential_proxy.CALLER_ROLE_SESSION_KV
+        for path in (
+            "/v1/chat/slack/api",
+            "/v1/chat/api",
+            "/v1/chat/teams/api",
+            "/v1/chat/teams/events",
+            "/v1/chat/a2a/events",
+            credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "gke",
+            credential_proxy.watcher_policy.PLATFORM_PUBSUB_PREFIX + "pull",
+            credential_proxy.watcher_policy.WATCHER_GCP_PREFIX + "x",
+            "/v1/exec",
+            credential_proxy.ADMISSION_PATH,
+            "/v1/vcs/proposal-view",
+            "/v1/vcs/proposal-create",
+            "/v1/forge/refresh",
+            "/v1/github/refresh",
+            "/v1/feedback/submit",
+            credential_proxy.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/x",
+            credential_proxy.AUDIT_REPORTS_PREFIX,
+            credential_proxy.FINDINGS_PREFIX,
+            credential_proxy.schedule_tool.SCHEDULE_ROUTE,
+            "/v1/unknown",
+            "/healthz",
+        ):
+            for command in ("POST", "GET"):
+                with self.subTest(command=command, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = command
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    status, payload = handler.replies[0]
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_chat_role_keeps_each_route_it_had_beside_session_kv(self):
+        """The new role changes nothing of the chat role: the two reports by
+        any method that the table admitted, the chat relays, the MCP relay and
+        the Pub/Sub relay."""
+        chat = credential_proxy.CALLER_ROLE_CHAT
+        for path in (
+            credential_proxy.DIAL_PATH,
+            credential_proxy.TRACK_RECORD_PATH,
+            "/v1/chat/slack/api",
+            "/v1/chat/api",
+            "/v1/chat/teams/api",
+            credential_proxy.mcp_policy.MCP_RELAY_PREFIX + "gke",
+            credential_proxy.watcher_policy.PLATFORM_PUBSUB_PREFIX + "pull",
+        ):
+            for command in ("POST", "GET"):
+                with self.subTest(command=command, path=path):
+                    handler, principal = self._handler(path, chat)
+                    handler.command = command
+                    self.assertTrue(handler._role_permits(principal))
+                    self.assertEqual([], handler.replies)
+        self.assertEqual(
+            (chat, credential_proxy.CALLER_ROLE_SESSION_KV), credential_proxy.SESSION_KV_REPORT_ROLES
+        )
+        # No other role gained one of the two routes.
+        for role in credential_proxy.CALLER_ROLES:
+            if role in credential_proxy.SESSION_KV_REPORT_ROLES:
+                continue
+            for path in (credential_proxy.DIAL_PATH, credential_proxy.TRACK_RECORD_PATH):
+                with self.subTest(refused=role, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+
 
 class CredentialReachTest(unittest.TestCase):
     """The startup diagnostic for a token that reaches further than the install."""
@@ -8885,6 +9142,47 @@ class ManagedRepositoryGateTest(unittest.TestCase):
             self.assertFalse(credential_proxy.repository_is_managed("acme/secret", github))
             self.assertFalse(credential_proxy.repository_is_managed("acme/other", github))
 
+    def test_the_gate_admits_the_broker_column_of_the_served_forges_table(self):
+        # tests/data/served_forge_keys.json: the forges built from each row's
+        # configuration, and the managed list read through the gate. The
+        # gateway is held to the gateway column of the same rows
+        # (a2a/memory/served_forges_test.go) and the operator's served_forges
+        # value to served, so a forge the broker isn't handed is a repository
+        # neither side counts.
+        import gitops_workspace
+
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "served_forge_keys.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(cases), 6)
+        for case in cases:
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as tmp:
+                environment = {}
+                if case["forges"] is not None:
+                    config = Path(tmp) / "vcs-forges.json"
+                    config.write_text(json.dumps({"forges": case["forges"]}), encoding="utf-8")
+                    environment["VCS_FORGES_CONFIG"] = str(config)
+                with mock.patch.dict(os.environ, environment):
+                    if case["forges"] is None:
+                        os.environ.pop("VCS_FORGES_CONFIG", None)
+                    registry = credential_proxy.providers.Registry()
+                served = sorted({f"{forge.name}:{forge.hosts[0]}" for forge in registry.forges})
+                if case["served"] is not None:
+                    self.assertEqual(case["served"], served)
+                with mock.patch.object(gitops_workspace, "get_managed_repo_entries", return_value=case["entries"]), \
+                        mock.patch.object(gitops_workspace, "github_host", return_value=case["github_host"]), \
+                        mock.patch.object(credential_proxy, "_managed_repository_cache", None), \
+                        mock.patch.object(credential_proxy, "forge_registry", return_value=registry), \
+                        self.assertNoLogs(credential_proxy.LOGGER, level="ERROR"):
+                    listed = credential_proxy.managed_repositories()
+                    paths = {key.split("/", 1)[1] for key in listed if "/" in key}
+                    admitted = sorted(
+                        credential_proxy._repository_key(repo, forge)
+                        for forge in registry.forges
+                        for repo in paths
+                        if credential_proxy.repository_is_managed(repo, forge)
+                    )
+                self.assertEqual(case["broker"], admitted)
+
     def test_a_provider_this_install_did_not_build_is_refused_not_defaulted(self):
         # Review finding: an unknown provider used to fall back to the one
         # forge's list.
@@ -8963,6 +9261,9 @@ class BuildAuthenticatorTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 "aud-a2a": credential_proxy.CALLER_ROLE_A2A_CHAT,
+                # Session KV's audience is a fixed value of the broker, on
+                # every serviceaccount broker (SessionKVAudienceTest).
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
         )
 
@@ -9061,6 +9362,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
             {
                 "kubeagents-credential-proxy": credential_proxy.CALLER_ROLE_SHELL,
                 "kubeagents-credential-proxy-chat": credential_proxy.CALLER_ROLE_CHAT,
+                "kubeagents-credential-proxy-session-kv": credential_proxy.CALLER_ROLE_SESSION_KV,
             },
             authenticator.audience_roles,
         )
@@ -9094,6 +9396,7 @@ class BuildAuthenticatorTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 "aud-session": credential_proxy.CALLER_ROLE_SESSION,
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
         )
 
@@ -9309,6 +9612,7 @@ class MCPAudienceTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE: credential_proxy.CALLER_ROLE_MCP,
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
             authenticator.audience_roles,
         )
@@ -14184,6 +14488,7 @@ class ScopeAudienceTest(unittest.TestCase):
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_AUDIENCE: credential_proxy.CALLER_ROLE_SHELL,
                 "aud-chat": credential_proxy.CALLER_ROLE_CHAT,
                 credential_proxy.DEFAULT_CREDENTIAL_PROXY_SCOPE_AUDIENCE: credential_proxy.CALLER_ROLE_SCOPE,
+                credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE: credential_proxy.CALLER_ROLE_SESSION_KV,
             },
             authenticator.audience_roles,
         )
@@ -17674,6 +17979,207 @@ class TeamsInboundCallerBindingTest(unittest.TestCase):
                 authenticator = credential_proxy.build_authenticator()
         self.assertNotIn(credential_proxy.CALLER_ROLE_TEAMS_INBOUND, authenticator.audience_roles.values())
 
+
+class SessionKVAudienceTest(unittest.TestCase):
+    """Session KV's audience confers the session-kv role on every
+    serviceaccount broker, with no variable of the operator: the broker accepts
+    the audience one release before an operator renders a token for it. The
+    audience has no callers list, as the watcher audience has none. A caller
+    that it admits is one that the chat audience admits.
+    """
+
+    SHELL = "kubeagents-credential-proxy"
+    CHAT = "kubeagents-credential-proxy-chat"
+    SESSION_KV = "kubeagents-credential-proxy-session-kv"
+    AGENT = "system:serviceaccount:kubeagents-system:agent"
+    SANDBOX = "system:serviceaccount:kubeagents-system:agent-shell-sandbox"
+    # What an operator of this release renders for a broker, and nothing for
+    # Session KV's audience.
+    ENVIRONMENT = {
+        "CREDENTIAL_PROXY_AUTH_MODE": "serviceaccount",
+        "CREDENTIAL_PROXY_ALLOWED_CALLERS": f"{AGENT},{SANDBOX}",
+        "KUBERNETES_SERVICE_HOST": "10.0.0.1",
+        "CREDENTIAL_PROXY_AUDIENCE": SHELL,
+        "CREDENTIAL_PROXY_CHAT_AUDIENCE": CHAT,
+    }
+
+    def _build(self, **extra):
+        with mock.patch.dict(os.environ, {**self.ENVIRONMENT, **extra}, clear=True):
+            return credential_proxy.build_authenticator()
+
+    def _review(self, username, *audiences):
+        return {
+            "status": {
+                "authenticated": True,
+                "audiences": list(audiences),
+                "user": {"username": username, "uid": "sa-uid", "groups": []},
+            }
+        }
+
+    def test_the_audience_is_a_fixed_value_of_the_broker(self):
+        self.assertEqual(self.SESSION_KV, credential_proxy.DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE)
+        self.assertEqual("session-kv", credential_proxy.CALLER_ROLE_SESSION_KV)
+        self.assertIn(credential_proxy.CALLER_ROLE_SESSION_KV, credential_proxy.CALLER_ROLES)
+
+    def test_a_broker_accepts_the_audience_with_no_variable_for_it(self):
+        authenticator = self._build()
+        self.assertEqual(
+            {
+                self.SHELL: credential_proxy.CALLER_ROLE_SHELL,
+                self.CHAT: credential_proxy.CALLER_ROLE_CHAT,
+                self.SESSION_KV: credential_proxy.CALLER_ROLE_SESSION_KV,
+            },
+            authenticator.audience_roles,
+        )
+        # The TokenReview asks the API server about this audience too.
+        self.assertIn(self.SESSION_KV, sorted(authenticator.audience_roles))
+
+    def test_a_token_of_the_audience_gets_the_session_kv_role_and_not_the_chat_role(self):
+        principal = self._build()._principal_from(self._review(self.AGENT, self.SESSION_KV))
+        self.assertEqual(credential_proxy.CALLER_ROLE_SESSION_KV, principal.role)
+        self.assertNotEqual(credential_proxy.CALLER_ROLE_CHAT, principal.role)
+        self.assertNotEqual(credential_proxy.CALLER_ROLE_SESSION, principal.role)
+
+    def test_a_token_of_the_chat_audience_does_not_get_the_session_kv_role(self):
+        principal = self._build()._principal_from(self._review(self.AGENT, self.CHAT))
+        self.assertEqual(credential_proxy.CALLER_ROLE_CHAT, principal.role)
+        shell = self._build()._principal_from(self._review(self.SANDBOX, self.SHELL))
+        self.assertEqual(credential_proxy.CALLER_ROLE_SHELL, shell.role)
+
+    def test_a_token_of_both_audiences_is_refused(self):
+        with self.assertRaisesRegex(credential_proxy.AuthenticationError, "more than one"):
+            self._build()._principal_from(self._review(self.AGENT, self.CHAT, self.SESSION_KV))
+
+    def test_a_caller_off_the_allowed_list_is_refused_with_the_audience(self):
+        stranger = "system:serviceaccount:other:stranger"
+        with self.assertRaisesRegex(credential_proxy.AuthenticationError, "not permitted"):
+            self._build()._principal_from(self._review(stranger, self.SESSION_KV))
+
+    def test_no_variable_sets_or_removes_the_audience(self):
+        # A name in the form of the other audiences' variables is not read: a
+        # CR entry of that name moves nothing.
+        name = "CREDENTIAL_PROXY_SESSION_KV_AUDIENCE"
+        for value in ("another-audience", "", self.SHELL):
+            with self.subTest(value=value):
+                authenticator = self._build(**{name: value})
+                self.assertEqual(
+                    [self.SESSION_KV],
+                    [
+                        audience
+                        for audience, role in authenticator.audience_roles.items()
+                        if role == credential_proxy.CALLER_ROLE_SESSION_KV
+                    ],
+                )
+                self.assertEqual(credential_proxy.CALLER_ROLE_SHELL, authenticator.audience_roles[self.SHELL])
+
+        # No other name moves it either, and this part names no variable. It
+        # records each name that build_authenticator asks the environment for,
+        # and sets each one in turn to a value of its own. A name that the
+        # broker asks only with another name set joins the list.
+        asked = set()
+
+        class Recorded(dict):
+            def get(self, key, default=None):
+                asked.add(key)
+                return super().get(key, default)
+
+            def __getitem__(self, key):
+                asked.add(key)
+                return super().__getitem__(key)
+
+            def __contains__(self, key):
+                asked.add(key)
+                return super().__contains__(key)
+
+        def build(**extra):
+            with mock.patch.object(os, "environ", Recorded({**self.ENVIRONMENT, **extra})):
+                return credential_proxy.build_authenticator()
+
+        build()
+        self.assertLessEqual(set(self.ENVIRONMENT), asked)
+        # Another value of the mode variable is no serviceaccount broker.
+        done = {"CREDENTIAL_PROXY_AUTH_MODE"}
+        while asked - done:
+            name = min(asked - done)
+            done.add(name)
+            with self.subTest(name=name):
+                roles = build(**{name: f"value-of-{name.lower()}"}).audience_roles
+                self.assertEqual(
+                    [self.SESSION_KV],
+                    [
+                        audience
+                        for audience, role in roles.items()
+                        if role == credential_proxy.CALLER_ROLE_SESSION_KV
+                    ],
+                )
+
+    def test_an_operator_audience_of_the_same_value_keeps_its_role(self):
+        # A collision is refused, not resolved: the audience that the operator
+        # rendered keeps its role, and the session-kv role is not conferred.
+        for name, role in (
+            ("CREDENTIAL_PROXY_CHAT_AUDIENCE", credential_proxy.CALLER_ROLE_CHAT),
+            ("CREDENTIAL_PROXY_SESSION_AUDIENCE", credential_proxy.CALLER_ROLE_SESSION),
+            ("CREDENTIAL_PROXY_WATCHER_AUDIENCE", credential_proxy.CALLER_ROLE_WATCHER),
+            ("CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE", credential_proxy.CALLER_ROLE_A2A_CHAT),
+        ):
+            with self.subTest(name=name):
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                    authenticator = self._build(**{name: self.SESSION_KV})
+                self.assertEqual(role, authenticator.audience_roles[self.SESSION_KV])
+                self.assertNotIn(credential_proxy.CALLER_ROLE_SESSION_KV, authenticator.audience_roles.values())
+                self.assertTrue(any("session-kv role" in line for line in logs.output), logs.output)
+
+    def test_the_audience_admits_the_callers_that_the_chat_audience_admits(self):
+        """No caller gets more through the new audience: each binding that
+        holds a caller to its own audience refuses the session-kv audience as
+        it refuses the chat one, and the two callers that no binding holds are
+        the two that the chat audience admits today."""
+        bound = {
+            "session": "system:serviceaccount:kubeagents-system:agent-a2a-session",
+            "mcp": "system:serviceaccount:kubeagents-system:agent-a2a-mcp",
+            "scope": "system:serviceaccount:kubeagents-system:agent-scope-publisher",
+            "curator": "system:serviceaccount:kubeagents-system:agent-a2a-curator",
+            "gateway": "system:serviceaccount:kubeagents-system:agent-a2a-gateway",
+            "receiver": "system:serviceaccount:kubeagents-system:agent-teams-inbound",
+            "profile": "system:serviceaccount:kubeagents-profiles:auditor-read",
+        }
+        stranger = "system:serviceaccount:other:stranger"
+        authenticator = credential_proxy.ServiceAccountAuthenticator(
+            audience_roles={
+                self.SHELL: credential_proxy.CALLER_ROLE_SHELL,
+                self.CHAT: credential_proxy.CALLER_ROLE_CHAT,
+                self.SESSION_KV: credential_proxy.CALLER_ROLE_SESSION_KV,
+            },
+            allowed_callers=frozenset({self.AGENT, self.SANDBOX, *bound.values()}),
+            session_callers=frozenset({bound["session"]}),
+            mcp_callers=frozenset({bound["mcp"]}),
+            scope_callers=frozenset({bound["scope"]}),
+            curator_callers=frozenset({bound["curator"]}),
+            a2a_reports_callers=frozenset({bound["gateway"]}),
+            a2a_chat_callers=frozenset({bound["gateway"]}),
+            teams_inbound_callers=frozenset({bound["receiver"]}),
+            profile_identities={bound["profile"]: object()},
+            api_host="10.0.0.1",
+            api_port="443",
+            ca_file="",
+            token_file="/nonexistent",
+            cache_seconds=0.0,
+        )
+
+        def admitted(username, audience):
+            try:
+                return authenticator._principal_from(self._review(username, audience)).role
+            except credential_proxy.AuthenticationError:
+                return None
+
+        for username in (self.AGENT, self.SANDBOX):
+            with self.subTest(admitted=username):
+                self.assertEqual(credential_proxy.CALLER_ROLE_CHAT, admitted(username, self.CHAT))
+                self.assertEqual(credential_proxy.CALLER_ROLE_SESSION_KV, admitted(username, self.SESSION_KV))
+        for username in (*bound.values(), stranger):
+            with self.subTest(refused=username):
+                self.assertIsNone(admitted(username, self.CHAT))
+                self.assertIsNone(admitted(username, self.SESSION_KV))
 
 
 class ProjectRepositoryTest(unittest.TestCase):

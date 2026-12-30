@@ -130,6 +130,17 @@ type NotifyRequest struct {
 	// console frame carries it (report), so a console client offers a
 	// reply under that post alone.
 	Report bool `json:"report,omitempty"`
+	// Source, with Report, is the incident source the sender stored the
+	// card's report under: the kanban notifier's card relay sets
+	// IncidentSourceKanbanTriage on an actionable card's report, and no
+	// other sender sets it. The gateway keeps the report with it and relays
+	// it (PushedReport.CardSource) only when it is one of
+	// CardReportSources; any other value, or one without Report, is kept as
+	// no source and the post goes out as it would with none. A gateway from
+	// before the field drops it (the request decodes with encoding/json,
+	// which ignores a field it does not know), so the report is kept with
+	// no source.
+	Source string `json:"source,omitempty"`
 }
 
 // NotifyReply is the answer: the first message posted and the thread it
@@ -139,7 +150,13 @@ type NotifyRequest struct {
 type NotifyReply struct {
 	MessageID string `json:"message_id,omitempty"`
 	ThreadID  string `json:"thread_id,omitempty"`
-	Error     string `json:"error,omitempty"`
+	// ChatID is the channel a home post landed in (the home channel, or a
+	// scheduled report's destination), so a caller that keeps the thread
+	// for later replies keeps the chat it belongs to with it. Empty on a
+	// conversation's answer, whose thread is the conversation, and on a
+	// refusal.
+	ChatID string `json:"chat_id,omitempty"`
+	Error  string `json:"error,omitempty"`
 	// Retry marks a refusal that says nothing about the request: the gateway
 	// is stopping, or couldn't read the conversation's record in time.
 	// Nothing was posted, and the same request may land later, so a sender
@@ -174,6 +191,19 @@ const (
 	TeamsThreadToken = ";messageid="
 )
 
+// InjectKeyPrefix begins every conversation key of the gateway's inject
+// door (a2a/gateway/inject.go injectKeyPrefix), which no chat backend's key
+// carries. InjectThreadKeyPrefix begins the door's thread-keyed form,
+// inject:thread/<id>: a key that reads as one thread
+// (ThreadKeyedConversation) and whose report address is the key itself
+// (ReportThreadAddress), so an eval can drive a chat thread's report path
+// on a conversation that keeps the door's prefix in its address. Every
+// other inject key is one long conversation, as before.
+const (
+	InjectKeyPrefix       = "inject:"
+	InjectThreadKeyPrefix = InjectKeyPrefix + "thread/"
+)
+
 // WholeConversationKey reports whether key names a conversation every
 // top-level message shares rather than one thread.
 func WholeConversationKey(key string) bool {
@@ -199,10 +229,14 @@ var threadKeyedPrefixes = []string{"slack:", "gchat:", TeamsKeyPrefix}
 
 // ThreadKeyedConversation reports whether key names one thread of a chat
 // backend: a thread-keyed prefix, and not a key every top-level message
-// shares (WholeConversationKey).
+// shares (WholeConversationKey), or the inject door's thread form with an
+// id after it (InjectThreadKeyPrefix).
 func ThreadKeyedConversation(key string) bool {
 	if WholeConversationKey(key) {
 		return false
+	}
+	if strings.HasPrefix(key, InjectThreadKeyPrefix) {
+		return len(key) > len(InjectThreadKeyPrefix)
 	}
 	for _, prefix := range threadKeyedPrefixes {
 		if strings.HasPrefix(key, prefix) {

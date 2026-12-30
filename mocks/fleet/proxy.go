@@ -259,19 +259,25 @@ func (p *EgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// request for a host the mock does not serve is unmocked egress, with or
 	// without a token.
 	if !p.isMockedHost(host) {
-		p.unmockedRefusals.Add(1)
-		http.Error(w, unmockedHostMessage+": "+host, http.StatusBadGateway)
+		p.refuseUnmocked(w, host)
 		return
 	}
 	p.dispatchHost(host, w, r)
+}
+
+// refuseUnmocked counts a request for a host that the mock does not serve and
+// logs the host, so that a run with unmocked egress shows what was refused.
+func (p *EgressProxy) refuseUnmocked(w http.ResponseWriter, host string) {
+	p.unmockedRefusals.Add(1)
+	log.Printf("%s: %s", unmockedHostMessage, strconv.Quote(host))
+	http.Error(w, unmockedHostMessage+": "+host, http.StatusBadGateway)
 }
 
 func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	p.connectTunnels.Add(1)
 	host := stripPort(r.Host)
 	if !p.isMockedHost(host) {
-		p.unmockedRefusals.Add(1)
-		http.Error(w, unmockedHostMessage+": "+host, http.StatusBadGateway)
+		p.refuseUnmocked(w, host)
 		return
 	}
 	hj, ok := w.(http.Hijacker)
@@ -417,8 +423,7 @@ func (p *EgressProxy) dispatchHost(host string, w http.ResponseWriter, r *http.R
 	case strings.HasSuffix(host, "."+cfg.ClusterDomain):
 		p.farm.ServeCluster(host, w, r)
 	default:
-		p.unmockedRefusals.Add(1)
-		http.Error(w, unmockedHostMessage+": "+host, http.StatusBadGateway)
+		p.refuseUnmocked(w, host)
 	}
 }
 

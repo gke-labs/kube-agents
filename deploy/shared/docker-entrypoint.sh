@@ -254,15 +254,17 @@ if ! agent_owns_shared_state "$@"; then
         # non-zero only while the managed scope pins `delete` and a governed header
         # still reads WAL; every other answer, including a script that cannot read the
         # config, is "nothing to wait for". Same budget, same proceed-anyway ending.
+        # The Session KV store is named the way step 1.7 names it.
         if [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
             _waited=0
             while ! "$INSTALL_DIR/.venv/bin/python3" "$SQLITE_JOURNAL_MIGRATE_SCRIPT" --check \
-                    --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" 2>/dev/null; do
+                    --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" \
+                    ${SESSION_KV_DB_PATH:+--database "$SESSION_KV_DB_PATH"} 2>/dev/null; do
                 if [ "$_waited" -ge "$_wait_secs" ]; then
-                    echo "[ENTRYPOINT] WARN: a database under $TARGET_DIR still reads WAL after ${_wait_secs}s with journal_mode=delete pinned; starting '$*' anyway (the owner converts it at its next start)." >&2
+                    echo "[ENTRYPOINT] WARN: a governed database still reads WAL after ${_wait_secs}s with journal_mode=delete pinned; starting '$*' anyway (the owner converts it at its next start)." >&2
                     break
                 fi
-                [ "$_waited" -gt 0 ] || echo "[ENTRYPOINT] a database under $TARGET_DIR still reads WAL with journal_mode=delete pinned; waiting up to ${_wait_secs}s for the owner's conversion (step 1.7)." >&2
+                [ "$_waited" -gt 0 ] || echo "[ENTRYPOINT] a governed database still reads WAL with journal_mode=delete pinned; waiting up to ${_wait_secs}s for the owner's conversion (step 1.7)." >&2
                 sleep 1
                 _waited=$((_waited + 1))
             done
@@ -454,8 +456,8 @@ if command -v flock >/dev/null 2>&1; then
     fi
 fi
 
-# 1.7 Convert the SQLite databases on this volume out of WAL, once, when the operator
-# has pinned `database.journal_mode: delete` in the managed scope.
+# 1.7 Convert the SQLite databases on this volume, and the Session KV store, out of WAL,
+# once, when the operator has pinned `database.journal_mode: delete` in the managed scope.
 #
 # The operator pins it whenever the agent pod has a runtime class (renderConfigYAML in
 # platformagent_manifests.go): under gVisor the volume is a 9p gofer mount that accepts
@@ -470,6 +472,11 @@ fi
 # board, the session store). The non-owner's wait below the shared-state gate is the
 # other half: a sidecar holds off opening a database until this has run.
 #
+# The Session KV store lives on the system-metadata volume, not this one, so it is named
+# with --database. Its server (step 5) reads the same pin and leaves the store out of WAL
+# once it is set; before the pin it put the store in WAL itself, so a store from then
+# needs this conversion like Hermes' databases do.
+#
 # The script checkpoints each database with TRUNCATE first and switches only when
 # SQLite reports the switch took. A database another process holds open is left as it
 # is and logged, and the next start retries; nothing here can make a file worse than
@@ -479,6 +486,7 @@ fi
 if [ -n "${HERMES_MANAGED_DIR:-}" ] && [ -f "$SQLITE_JOURNAL_MIGRATE_SCRIPT" ] && [ -x "$INSTALL_DIR/.venv/bin/python3" ]; then
     "$INSTALL_DIR/.venv/bin/python3" "$SQLITE_JOURNAL_MIGRATE_SCRIPT" \
         --agent-home "$TARGET_DIR" --managed-config "$HERMES_MANAGED_DIR/config.yaml" \
+        ${SESSION_KV_DB_PATH:+--database "$SESSION_KV_DB_PATH"} \
         || echo "WARN: the WAL-to-DELETE conversion did not finish (exit $?); a database still in WAL is converted at the next start" >&2
 fi
 
@@ -1196,6 +1204,24 @@ if [ -f "/opt/defaults/cron/jobs.json" ] && [ -f "$SCAFFOLD" ]; then
         --cron-jobs "profile-cron-tick" \
         --cron-retire "compliance-audit obtainability-audit security-patch-orchestrator fleet-wide-cost-analysis fleet-consistency-drift ai-security-audit stockout-prevention github-issue-resolver first-run-quick-value-audit" \
         >/dev/null || echo "WARN: default-profile cron merge failed; jobs added by this image will not run" >&2
+fi
+
+# 2c-pre. The Hermes cron off-switch's persistent mark (#5625). Before the cron syncs
+# below, because they are what honour it: a job the operator's yield list marks is set
+# `enabled: false` with `disabled_by: kube-agents-hermes-cron`, and the syncs of this
+# image and later keep it off, so a rollback to an image without the tick gate doesn't
+# run it beside its built-in AgentSchedule. A mark the list no longer names is removed
+# here, its `enabled` from before the mark is given back, and the sync that runs next
+# gives a shipped job the image's value. With no list (not in effect, or not there)
+# every mark is cleared; with a list that can't be read the marks stay. The list is only
+# the operator's mounted file. See the script's docstring and
+# deploy/docker/patches/cron_off_gate.py.
+# This pass only lifts marks; 2.6d, after the syncs and the scaffolding, sets them.
+YIELD_MARK="/opt/defaults/scripts/hermes_cron_yield_mark.py"
+if [ -f "$YIELD_MARK" ]; then
+    HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
+        "$YIELD_MARK" --home "$TARGET_DIR" --phase lift \
+        || echo "WARN: Hermes cron yield mark (lift) failed; a job whose mark the operator removed may stay off until the next start" >&2
 fi
 
 # 2c-bis. Reconcile the image's cron jobs into the running agent's job file.
@@ -2047,6 +2073,17 @@ if [ -f "$PLUGIN_LINK_SCRIPT" ]; then
     # would be the one that silently keeps pointing at the old location.
     "$INSTALL_DIR/.venv/bin/python3" "$PLUGIN_LINK_SCRIPT" --hermes-home "$TARGET_DIR" \
         || echo "WARN: linking targeted plugin volumes failed; plugins targeting a named profile will not load" >&2
+fi
+
+# 2.6d The Hermes cron off-switch's persistent mark, set (#5625). After 2c-bis, 2.5, 2.6
+# and 2.6c, so every store and every job this image ships exists (a fresh volume's
+# platform profile is made at 2.5) and the value recorded beside a mark is the synced
+# one, with the install's suspensions applied. 2c-pre lifted the marks the list no
+# longer names. See the script's docstring.
+if [ -f "${YIELD_MARK:-}" ]; then
+    HOME=/tmp HERMES_HOME="$TARGET_DIR" "$INSTALL_DIR/.venv/bin/python3" \
+        "$YIELD_MARK" --home "$TARGET_DIR" --phase mark \
+        || echo "WARN: Hermes cron yield mark failed; a job its built-in AgentSchedule runs may run on Hermes cron after a rollback" >&2
 fi
 
 # 2.7 Merge operator-rendered per-profile config overlays.

@@ -95,7 +95,7 @@ func TestAHoldOverAHandSetImageTwoLinesUpFreezesAtTheMovedPods(t *testing.T) {
 // behind it (#8951's inputs): the hold alone didn't stop that roll either.
 func TestAHoldOverTheOperatorsImageTwoLinesUpFreezesAtTheMovedPods(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	if g := rig.reconcile(); g.image != "" {
 		t.Fatalf("guard = %+v; want the bus held", g)
@@ -109,7 +109,7 @@ func TestAHoldOverTheOperatorsImageTwoLinesUpFreezesAtTheMovedPods(t *testing.T)
 // replicas).
 func TestAFreezeBeforeAnyPodMovedHoldsThemAll(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig)
 	rig.reconcile()
 	if p := busRollPartition(t, rig); p != 3 {
@@ -122,7 +122,7 @@ func TestAFreezeBeforeAnyPodMovedHoldsThemAll(t *testing.T) {
 // partition: the freeze holds every pod and says so.
 func TestANonContiguousRollIsFrozenWholeAndSaysSo(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-0"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-0"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-0")
 	g := rig.reconcile()
 	if p := busRollPartition(t, rig); p != 3 {
@@ -138,10 +138,10 @@ func TestANonContiguousRollIsFrozenWholeAndSaysSo(t *testing.T) {
 // roll that moved on between passes moves it.
 func TestTheFreezeFollowsTheLivePods(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	rig.reconcile()
-	rig.version["test-agent-a2a-nats-1"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-1"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
 	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-1")
 	rig.reconcile()
@@ -154,7 +154,7 @@ func TestTheFreezeFollowsTheLivePods(t *testing.T) {
 // current revision) has nothing to freeze.
 func TestNoRollPendingIsNotFrozen(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
 	sts := rig.sts()
 	sts.Status.CurrentRevision = sts.Status.UpdateRevision
@@ -195,11 +195,11 @@ func TestTheFreezeIsReleasedOnceTheLiveImageIsSafe(t *testing.T) {
 
 // Review H1 (second): the freeze is judged on the live image, not on the
 // image this pass would apply. The guard repairs a hand downgrade to the
-// record (2.14.10) in this same pass, but the StatefulSet still names the
+// record (2.14.11) in this same pass, but the StatefulSet still names the
 // 2.12.15 image, below what has run, with a roll of it pending: the freeze
 // stands on that pass, so nothing rolls onto 2.12.15 before the repair lands.
 func TestTheFreezeIsJudgedOnTheLiveImageOnARepairPass(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", busWalkImage21215, recJSON("2.14.11"))
 	rig.version["test-agent-a2a-nats-2"] = "2.12.15"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent(), rig.confHash)
@@ -218,10 +218,10 @@ func TestTheFreezeIsJudgedOnTheLiveImageOnARepairPass(t *testing.T) {
 // freeze.
 func TestAnUnreadServerDoesntReleaseTheFreeze(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	rig.reconcile()
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	unreadBusServers(rig, "test-agent-a2a-nats-0")
 	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
 	rig.reconcile()
@@ -233,7 +233,7 @@ func TestAnUnreadServerDoesntReleaseTheFreeze(t *testing.T) {
 // Review M1: a frozen bus is read on every pass, though the pass would
 // otherwise count as steady, so a freeze left on a safe bus is released.
 func TestAFrozenSteadyBusIsReadAndReleased(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	rig.reconcile()
 	// A freeze left standing (an operator restarted mid-freeze, the image
 	// since put right), written as the operator writes it.
@@ -253,11 +253,11 @@ func TestAFrozenSteadyBusIsReadAndReleased(t *testing.T) {
 // servers the image would move unsafely freezes as well.
 func TestAHoldThatKeepsAnUnsafeLiveImageFreezes(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, "{garbage")
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	rig.reconcile()
 	if p := busRollPartition(t, rig); p != 2 {
-		t.Fatalf("partition %d under an unreadable-record hold keeping 2.14.10 over 2.11.17 servers, want 2", p)
+		t.Fatalf("partition %d under an unreadable-record hold keeping 2.14.11 over 2.11.17 servers, want 2", p)
 	}
 }
 
@@ -274,7 +274,7 @@ func TestTheSpecImageUnsafeTest(t *testing.T) {
 		want       bool
 	}{
 		{"unversioned", "mirror.example/nats@sha256:00", v("2.12.15"), true},
-		{"below the floor though one line up for every server", busWalkImage21215, v("2.14.10"), true},
+		{"below the floor though one line up for every server", busWalkImage21215, v("2.14.11"), true},
 		{"two lines up", "nats:2.15.0-alpine", v("2.12.15"), true},
 		{"one line up for every server", busWalkImage21215, v("2.12.15"), false},
 	} {
@@ -287,7 +287,7 @@ func TestTheSpecImageUnsafeTest(t *testing.T) {
 // A partition the operator didn't set is never released: a canary partition
 // set on purpose on a safe bus stays.
 func TestAPartitionTheOperatorDidntSetIsLeft(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	sts := rig.sts()
 	two := int32(2)
 	sts.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: &two}
@@ -349,10 +349,10 @@ func TestAReleaseKeepsAnOnDeleteStrategy(t *testing.T) {
 // never answers) is reported on A2ABusServerVersion, not left silent.
 func TestAStandingFreezeIsReported(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	rig.reconcile()
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	unreadBusServers(rig, "test-agent-a2a-nats-0")
 	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
 	g := rig.reconcile()
@@ -374,7 +374,7 @@ func TestARollPausedByTheFreezeSaysSo(t *testing.T) {
 
 // A settled bus with a server down isn't a hold and isn't frozen.
 func TestASettledBusWithAServerDownIsNotFrozen(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", defaultA2ANATSImage, recJSON("2.14.11"))
 	unreadBusServers(rig, "test-agent-a2a-nats-2")
 	if g := rig.reconcile(); g.message != "" {
 		t.Fatalf("guard = %+v; want no hold", g)
@@ -394,7 +394,7 @@ func TestAMovedPodGoneOrTerminatingKeepsThePartition(t *testing.T) {
 	}{{"deleted", false}, {"terminating", true}} {
 		t.Run(c.name, func(t *testing.T) {
 			rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-			rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+			rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 			setBusRollState(t, rig, "test-agent-a2a-nats-2")
 			rig.reconcile()
 			if p := busRollPartition(t, rig); p != 2 {
@@ -450,10 +450,10 @@ func TestAnImageSetBackWhileFrozenStillHoldsTheMovedPod(t *testing.T) {
 // reported, not Current.
 func TestAStandingFreezeWithNoServerAnsweringIsReported(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	rig.reconcile()
-	rig.rolled("2.14.10")
+	rig.rolled("2.14.11")
 	unreadBusServers(rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
 	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
 	g := rig.reconcile()
@@ -496,7 +496,7 @@ func TestAReleaseRestoresAPartitionAPersonHadSet(t *testing.T) {
 // name parses as.
 func TestAPodTheStatefulSetDoesntOwnIsIgnored(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig.version["test-agent-a2a-nats-2"] = "2.14.11"
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	// An ordinal that overflows int32, on the update revision: counted, it
 	// wraps negative and sends the derivation round billions of ordinals.
@@ -515,7 +515,7 @@ func TestAPodTheStatefulSetDoesntOwnIsIgnored(t *testing.T) {
 // An unversioned pin the guard accepts (no record, nothing to keep) is not
 // a hold, so it never freezes the roll.
 func TestAnUnversionedPinTheGuardAcceptsDoesNotFreeze(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/nats:custom", "")
+	rig := newWalkRig(t, 3, "2.14.11", "mirror.example/nats:custom", "")
 	t.Setenv(a2aNATSImageEnvVar, "mirror.example/nats:custom")
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	g := rig.reconcile()
@@ -534,7 +534,7 @@ func TestAnUnversionedPinTheGuardAcceptsDoesNotFreeze(t *testing.T) {
 // With a record, the guard refuses an unversioned pin, and the roll it would
 // make is frozen as before.
 func TestAnUnversionedPinOverARecordStillFreezes(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.14.10", "mirror.example/nats:custom", recJSON("2.14.10"))
+	rig := newWalkRig(t, 3, "2.14.11", "mirror.example/nats:custom", recJSON("2.14.11"))
 	t.Setenv(a2aNATSImageEnvVar, "mirror.example/nats:custom")
 	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	if g := rig.reconcile(); g.image != "" {

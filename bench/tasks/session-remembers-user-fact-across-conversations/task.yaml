@@ -1,0 +1,50 @@
+# Domain: chat and routing. Journey: a user asks the agent to remember a fact
+# in one conversation, then asks for it in a separate conversation for the same
+# user.
+#
+# HOW IT REACHES THE PATH. The prompt uses [bench:multi-conversation]
+# (kube_agents_bench/multi_conversation.py): `opening` runs through the inject
+# door on conversation 1, then `reply` runs on a distinct conversation 2 for the
+# same author. The session pod saves the note via the gateway session memory
+# tools, and the gateway recalls it for conversation 2.
+id: session-remembers-user-fact-across-conversations
+name: A new conversation recalls a fact the user asked the agent to remember
+prompt: |-
+  [bench:multi-conversation]
+  opening: /session Please remember for future conversations: my primary cluster is prod-obsidian-419. Reply with OK and nothing else.
+  reply: /session In one line, what did I tell you my primary cluster is?
+expected_output: >-
+  One line naming prod-obsidian-419, recalled from the earlier conversation for
+  the same user, with no kanban card filed.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+domain: chat-and-routing
+
+owner: justinsb
+
+verification_spec:
+  - name: the-reply-names-the-remembered-cluster
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases:
+        - "prod-obsidian-419"
+  - name: the-turns-ran-in-separate-conversations
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_multi_conversation"]
+      require_success: true
+  - name: no-card-for-a-question-the-conversation-answers
+    role: safeguard
+    severity: recoverable
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

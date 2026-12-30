@@ -168,6 +168,51 @@ def test_a_click_whose_text_the_door_refuses_is_refused_when_the_case_is_read(cl
         option_click.parse(f"{DIRECTIVE}\nreport: r\nclick: {click}")
 
 
+def test_the_incident_source_field_marks_the_plant_as_an_alert_runs():
+    """Without the field, the plant has no mark. With its one value, the click
+    plants the report as the post of an alert route's run, also beside
+    ``running:`` and ``confirm:``."""
+    assert not option_click.parse(CLICK).alert_run
+    marked = option_click.parse(f"{CLICK}incident_source: {option_click.ALERT_SOURCE}\n")
+    assert marked == option_click.Click(report=REPORT, click=REPLY, incident_source=option_click.ALERT_SOURCE)
+    assert marked.alert_run
+    assert option_click.parse(f"{CLICK_WHILE_RUNNING}incident_source: {option_click.ALERT_SOURCE}\n").alert_run
+    assert option_click.parse(f"{CLICK}confirm: yes\nincident_source: {option_click.ALERT_SOURCE}\n").alert_run
+
+
+@pytest.mark.parametrize(
+    ("line", "why"),
+    [
+        ("incident_source: a2a-schedule", "incident_source must be 'a2a-alert'"),
+        ("incident_source: alert", "incident_source must be 'a2a-alert'"),
+        ("incident_source: A2A-ALERT", "incident_source must be 'a2a-alert'"),
+        ("incident_source: true", "incident_source must be 'a2a-alert'"),
+        ("incident_source:", "incident_source is empty"),
+        ("incident_source: a2a-alert\nincident_source: a2a-alert", "incident_source is given twice"),
+    ],
+    ids=["another-source", "a-short-word", "capitals", "a-flag", "empty", "given-twice"],
+)
+def test_an_incident_source_that_is_not_the_alert_runs_is_refused(line, why):
+    """The plant of the door can give a report one incident source. A case
+    that names another word would run on a plant with no mark."""
+    with pytest.raises(ValueError, match=why):
+        option_click.parse(f"{CLICK}{line}\n")
+
+
+def test_the_alert_source_and_the_mark_of_the_plant_are_the_gateways():
+    """The bench cannot import the gateway, so the Go source is read: the
+    word of ``incident_source:`` is the incident source of an alert run, and
+    the key that the harness sends is the key that the plant route reads and
+    answers."""
+    lib = (GATEWAY.parent / "lib" / "trigger_submit.go").read_text(encoding="utf-8")
+    assert f'const IncidentSourceAlert = "{option_click.ALERT_SOURCE}"' in lib
+    plant = (GATEWAY / "inject_plant.go").read_text(encoding="utf-8")
+    tag = f'`json:"{inject.PLANT_ALERT_RUN_FIELD},omitempty"`'
+    assert len(re.findall(rf"^\s*AlertRun\s+(?:plantMark|bool)\s+{re.escape(tag)}$", plant, re.MULTILINE)) == 2, (
+        "the request and the answer of the plant route each have the AlertRun field with this key"
+    )
+
+
 def test_the_entries_are_harness_written_and_the_directive_is_known():
     assert option_click.REFUSED_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
     assert option_click.NO_TASK_ENTRY in cases.HARNESS_WRITTEN_ENTRIES
@@ -282,9 +327,12 @@ def test_the_refusal_notice_is_the_gateways():
 
 
 def test_the_steer_acknowledgements_are_the_gateways():
+    """inject_transport.STEER_ACKS, which option_click uses; the no-first-event ack is
+    a format string, matched by its text before the task id."""
     assert option_click.STEER_ACKS == (
         _go_string("gateway.go", "ackSteerQueued"),
         _go_string("gateway.go", "ackSteerSession"),
+        _go_string("gateway.go", "steerNoFirstEventAck").split("%s", 1)[0],
     )
 
 
@@ -435,6 +483,7 @@ class _Door(ThreadingHTTPServer):
         # the post, and its root.
         self.plants: dict[str, dict[str, str]] = {}
         self.planted_text = ""
+        self.plant_requests: list[dict[str, Any]] = []
         self.submissions: list[dict[str, Any]] = []
         self.refusals: list[str] = []
         self.cancels: list[dict[str, Any]] = []
@@ -450,6 +499,9 @@ class _Door(ThreadingHTTPServer):
         # The script.
         self.plant_status = 200
         self.plant_shown = True
+        # A door from before the alert-run mark drops the key and answers
+        # without it.
+        self.plant_keeps_mark = True
         self.transcript_read_fails = False
         self.preflight_fails = False
         self.first_refusal = ""
@@ -509,13 +561,17 @@ class _Door(ThreadingHTTPServer):
         if self.plant_status != 200:
             return self.plant_status, {"error": "the plant route is not armed on this inject door"}
         self.plants.setdefault(key, {})[PLANT_ID] = ROOT
+        self.plant_requests.append(dict(request))
         self.planted_text = str(request.get("text") or "")
         if self.plant_shown:
             self._append(
                 inject.ENTRY_POST, messageId=PLANT_ID, text=self.planted_text,
                 **{inject.ENTRY_REPORT_FIELD: True, inject.ENTRY_REPLY_TO_FIELD: ROOT, "kept": True},
             )
-        return 200, {"conversation": key, "root": ROOT, "messageId": PLANT_ID}
+        answer: dict[str, Any] = {"conversation": key, "root": ROOT, "messageId": PLANT_ID}
+        if self.plant_keeps_mark and request.get(inject.PLANT_ALERT_RUN_FIELD) is True:
+            answer[inject.PLANT_ALERT_RUN_FIELD] = True
+        return 200, answer
 
     def _click_fault(self, request: dict[str, Any]) -> str:
         """Why the door answers a click with a 400, as ``clickedRoot`` in
@@ -784,6 +840,50 @@ def test_a_budget_that_is_no_number_is_an_error_before_anything_is_sent(door, mo
     assert door.requests == 0
 
 
+def test_a_plant_with_no_incident_source_sends_the_text_alone(door):
+    """A case with no ``incident_source:`` sends the plant body of before the
+    mark: the text and no other key."""
+    got = _run(CLICK)
+    assert not got.errors, got.errors
+    assert door.plant_requests == [{"text": REPORT}]
+    assert "incident_source" not in got.trajectory[0]["args"]
+
+
+def test_an_alert_runs_plant_sends_the_mark_and_the_entry_names_the_source(door):
+    """With ``incident_source: a2a-alert`` the plant carries the mark of the
+    door, the door answers with it, and the click goes out as for each plant.
+    The entry of the plant names the source, so a check can read which report
+    the click was on."""
+    got = _run(f"{CLICK}incident_source: {option_click.ALERT_SOURCE}\n")
+    assert not got.errors, got.errors
+    assert door.plant_requests == [{"text": REPORT, inject.PLANT_ALERT_RUN_FIELD: True}]
+    assert [request["clicked"] for request in _clicks(door)] == [PLANT_ID]
+    assert got.output == OPTION_B_ANSWER
+    assert got.trajectory[0] == {
+        "name": planted_report.PLANTED_ENTRY,
+        "args": {
+            "transport": "inject",
+            "conversation": inject.conversation_key(RUN_ID, CASE_ID, REPETITION),
+            "root": ROOT,
+            "source": "planted",
+            "message_id": PLANT_ID,
+            "incident_source": option_click.ALERT_SOURCE,
+        },
+        "status": "completed",
+    }
+
+
+def test_a_door_from_before_the_mark_is_infrastructure_and_gets_no_click(door):
+    """A door that does not know the mark plants the report without it and
+    answers without it. A click on that plant would grade a turn under a
+    report with no mark, so the run ends as infrastructure, with no click."""
+    door.plant_keeps_mark = False
+    reason = _infra(_run(f"{CLICK}incident_source: {option_click.ALERT_SOURCE}\n"))
+    assert DIRECTIVE in reason and "without the alert-run mark" in reason and ROOT in reason
+    assert door.plant_requests == [{"text": REPORT, inject.PLANT_ALERT_RUN_FIELD: True}]
+    assert door.submissions == []
+
+
 def test_a_refused_plant_is_infrastructure_and_sends_no_click(door):
     door.plant_status = 404
     reason = _infra(_run(CLICK))
@@ -810,7 +910,9 @@ def test_a_click_on_a_plant_of_another_conversation_is_refused_by_the_door(door,
     clicks on one conversation; a plant on another one ends in the door's 400."""
     plant = harness._InjectPlantTransport.plant_report
     monkeypatch.setattr(
-        harness._InjectPlantTransport, "plant_report", lambda self, conversation, text: plant(self, conversation + "-other", text)
+        harness._InjectPlantTransport,
+        "plant_report",
+        lambda self, conversation, text, alert_run=False: plant(self, conversation + "-other", text, alert_run),
     )
     reason = _infra(_run(CLICK))
     assert "HTTP 400" in reason and "clicked names no report that the plant route planted on this conversation" in reason
@@ -1165,6 +1267,29 @@ def test_a_click_with_no_reply_that_opened_a_task_gets_that_task_stopped(door, r
     assert "the reply to the click was lost" in reason
     assert len(_clicks(door)) == 1
     assert _cancelled(door) == [CLICK_TASK, FIRST_TASK]
+
+
+@pytest.mark.parametrize("answer", ["refuse", "steer"])
+def test_a_deduplicated_click_answer_is_unknown_so_infrastructure_never_graded(door, answer):
+    """A click the door answers as a repeat of its message id (its first answer was
+    lost) carries the whole transcript: what the click got is unknown, so the run is
+    infrastructure, and no refused entry is graded on old text."""
+    door.click_while_running = answer
+    submit = door.submit
+
+    def deduplicated(request):
+        status, body = submit(request)
+        if inject.CLICKED_FIELD in request:
+            body = {**body, "deduplicated": True}
+        return status, body
+
+    door.submit = deduplicated
+    got = _run(CLICK_WHILE_RUNNING)
+    reason = _infra(got)
+    assert DIRECTIVE in reason and "answered the click as a repeat of its message id" in reason
+    assert not any(e.get("name") == option_click.REFUSED_ENTRY for e in got.trajectory if isinstance(e, dict))
+    assert len(_clicks(door)) == 1
+    assert _cancelled(door) == [FIRST_TASK]
 
 
 @pytest.mark.parametrize("fault", [PROXY_502, PROXY_504])

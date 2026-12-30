@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -17,6 +16,7 @@ import (
 // holds the snapshot to the rendered limits (refusing one over them) and
 // widens its max_consumers; named back, it restores the stream as it was.
 func TestTheDirectionDecidesTheRestoreNotTheServerCount(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	open := func(t *testing.T) *nats.Conn {
 		t.Helper()
@@ -72,6 +72,7 @@ func TestTheDirectionDecidesTheRestoreNotTheServerCount(t *testing.T) {
 // as it did; a --direction that is neither forward nor back is refused
 // before anything connects.
 func TestTheRestorePodsDirectionFlag(t *testing.T) {
+	t.Parallel()
 	var stderr bytes.Buffer
 	code := Main(context.Background(), []string{"restore", "--streams", "TASKS", "--dir", t.TempDir(), "--run-file", "/nonexistent", "--direction", "sideways"}, &stderr)
 	if code != 2 || !strings.Contains(stderr.String(), `--direction "sideways" is neither forward nor back`) {
@@ -84,6 +85,7 @@ func TestTheRestorePodsDirectionFlag(t *testing.T) {
 // directions restore it at one replica and raise it to three, keeping its
 // messages; neither refuses it for its replica count.
 func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
+	// Serial: starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	for _, forward := range []bool{true, false} {
 		base := t.TempDir()
@@ -95,13 +97,7 @@ func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
 			t.Fatal(err)
 		}
 		js, _ := nc.JetStream()
-		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-			if _, err := js.AccountInfo(); err == nil {
-				break
-			} else if time.Now().After(deadline) {
-				t.Fatalf("the cluster's JetStream never came up: %v", err)
-			}
-		}
+		waitMetaFormed(t, s0, s1, s2)
 		seedBus(t, s1.ClientURL(), 3)
 		var buf bytes.Buffer
 		meta, err := Snapshot(ctx, nc, "TASKS", &buf)
@@ -141,6 +137,7 @@ func TestAThreeReplicaSnapshotRestoresIntoThreeServersBothWays(t *testing.T) {
 // forward restore does: the server proposes them only after the restore
 // answers, and a raise before that would leave them out of the remap.
 func TestTheWayBackIntoThreeServersWaitsForItsConsumers(t *testing.T) {
+	// Serial: swaps package-level listAssigned and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	ctx := context.Background()
 	base := t.TempDir()
 	s0 := startServer(t, "a2a-nats-0", filepath.Join(base, "0"), 16251)
@@ -153,13 +150,7 @@ func TestTheWayBackIntoThreeServersWaitsForItsConsumers(t *testing.T) {
 	}
 	defer nc.Close()
 	js, _ := nc.JetStream()
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 	seedBus(t, s1.ClientURL(), 3)
 	var buf bytes.Buffer
 	meta, err := Snapshot(ctx, nc, "TASKS", &buf)

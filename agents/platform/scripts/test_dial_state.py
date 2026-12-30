@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import dial_state
 
+SERVER_POLL_INTERVAL = 0.01  # seconds (stdlib serve_forever default is 0.5)
+
 NOW = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc)
 REPO = "https://github.com/org/infra"
 KEY = "github.com/org/infra"
@@ -542,7 +544,7 @@ class ReporterTest(DialCase):
                 pass
 
         server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
         self.addCleanup(server.shutdown)
         token = Path(self.home) / "token"
         token.write_text("chat-token\n")

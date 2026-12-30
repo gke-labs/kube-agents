@@ -1,2 +1,0 @@
-change: "the `bin` directories of a profile's tools are at the end of the profile pod's `PATH`, in list order"
-meets: "Installs with an AgentProfile that sets `spec.tools`; a profile without tools is unchanged. The `PATH` value changes in the pod template of such a profile's warm pool and in its Job template, so the pool rolls once. A command name that is in an earlier directory of `PATH` runs from that directory."

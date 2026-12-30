@@ -19,7 +19,8 @@ var provisionedStreams = []string{
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "KV_people", "DISPATCH_STOPS",
 	"KV_SCHEDULED_REPORTS", "KV_SCHEDULE_THREADS", "KV_SCHEDULE_PROPOSALS",
-	"KV_EVENT_REPORTS",
+	"KV_EVENT_REPORTS", "KV_SCHEDULED_RUN_STEPS", "KV_EVENT_RUN_STEPS",
+	"KV_user-memory",
 }
 
 func policyOf(cfg nats.StreamConfig) StreamPolicy {
@@ -32,6 +33,7 @@ func policyOf(cfg nats.StreamConfig) StreamPolicy {
 }
 
 func TestTheFreshInstallReferenceCoversEveryProvisionedStream(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +52,7 @@ func TestTheFreshInstallReferenceCoversEveryProvisionedStream(t *testing.T) {
 // Every policy field, changed alone, is a difference Check reports; a
 // stream matching its policy reports none.
 func TestAPolicyCatchesEveryFieldItDecides(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -100,6 +103,7 @@ func TestAPolicyCatchesEveryFieldItDecides(t *testing.T) {
 // warning; a policy field never is (Check owns those); a stream the
 // reference does not know is a warning too.
 func TestDriftOutsideThePolicyIsNamed(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -129,6 +133,7 @@ func TestDriftOutsideThePolicyIsNamed(t *testing.T) {
 // not drift: a migration on 2.11 or later must not warn about each stream.
 // A metadata key anyone else set is still drift.
 func TestServerVersionMetadataIsNotDrift(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -150,6 +155,7 @@ func TestServerVersionMetadataIsNotDrift(t *testing.T) {
 // empty placement is the default either way, not drift. Each stream is
 // compared in the spelling the reference does not hold.
 func TestAnEmptyPlacementIsNotDrift(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -176,6 +182,7 @@ func TestAnEmptyPlacementIsNotDrift(t *testing.T) {
 // append differs from the one before in that key alone. That is the server's
 // mark, not a change outside the subjects; any other metadata key is.
 func TestSubjectAppendIgnoresTheServersOwnMetadata(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -203,6 +210,7 @@ func TestSubjectAppendIgnoresTheServersOwnMetadata(t *testing.T) {
 // subject is refused, never read as a match, and so is an empty list; a
 // subset passes, with each missing subject named as a warning.
 func TestSubjectsMustBeExactlyAmongThePolicys(t *testing.T) {
+	t.Parallel()
 	p := StreamPolicy{Name: "TOPICS-STATE", Subjects: []string{"a2a.topics.x", "a2a.topics.y"}}
 	cfg := func(subjects ...string) nats.StreamConfig {
 		return nats.StreamConfig{Name: "TOPICS-STATE", Subjects: subjects}
@@ -249,6 +257,7 @@ func TestSubjectsMustBeExactlyAmongThePolicys(t *testing.T) {
 // Appending missing subjects refuses any change other than added policy
 // subjects: no removed subject, no changed limit or retention, no RePublish.
 func TestSubjectAppendRefusesEveryNonSubjectChange(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)
@@ -376,6 +385,7 @@ func TestSubjectAppendRefusesEveryNonSubjectChange(t *testing.T) {
 }
 
 func TestAppendMissingSubjectsOnARealServer(t *testing.T) {
+	t.Parallel()
 	f, err := LoadFreshStreams()
 	if err != nil {
 		t.Fatal(err)

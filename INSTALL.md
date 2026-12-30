@@ -48,7 +48,7 @@ Run the interactive one-liner installer directly in **Google Cloud Shell** or an
 curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
 ```
 
-_Substitute `<RELEASE_VERSION>` with the desired release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.4.0`; a GitLab install needs `0.9.0` or later)._
+_Substitute `<RELEASE_VERSION>` with the desired release tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, the latest one; a GitLab install needs `0.9.0` or later)._
 
 For a GitOps repository on a GitHub Enterprise Server, add `--gitops-host` (and, for a private CA, `--gitops-ca-file`): see [GitHub Enterprise Server](#github-enterprise-server).
 
@@ -235,7 +235,7 @@ curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSI
   --gcp-project-id="my-gcp-project"
 ```
 
-_Guidance for AI Agents:_ For production deployments, deploy or test from an official release using the release installer (`<RELEASE_VERSION>/install.sh`), the published release tarball (`kube-agents-<RELEASE_VERSION>.tar.gz` from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), e.g. `0.4.0`; a GitLab install needs `0.9.0` or later), or `git clone --branch <RELEASE_VERSION>` if a Git checkout is specifically needed. Do not deploy from a `main` checkout: manifests and CRD schemas on `main` diverge from released versions, and `verify_local_source_ref` blocks mismatched revisions.
+_Guidance for AI Agents:_ For production deployments, deploy or test from an official release using the release installer (`<RELEASE_VERSION>/install.sh`), the published release tarball (`kube-agents-<RELEASE_VERSION>.tar.gz` from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases), e.g. for the latest release tag; a GitLab install needs `0.9.0` or later), or `git clone --branch <RELEASE_VERSION>` if a Git checkout is specifically needed. Do not deploy from a `main` checkout: manifests and CRD schemas on `main` diverge from released versions, and `verify_local_source_ref` blocks mismatched revisions.
 
 #### GitOps Repository on GitLab
 
@@ -576,7 +576,7 @@ curl -fsSL https://github.com/gke-labs/kube-agents/releases/download/<RELEASE_VE
 cd kube-agents-<RELEASE_VERSION>
 ```
 
-Alternatively, if you require a Git repository checkout, clone pinned to an official release tag (for example, `0.4.0`; a GitLab install needs `0.9.0` or later):
+Alternatively, if you require a Git repository checkout, clone pinned to an official release tag (for example, the latest one; a GitLab install needs `0.9.0` or later):
 
 ```bash
 git clone --branch <RELEASE_VERSION> https://github.com/gke-labs/kube-agents.git
@@ -693,7 +693,7 @@ If your clusters may only pull from an approved registry, copy every image the i
 there first, then export both registry prefixes before provisioning:
 
 ```bash
-# Set to the target release tag (e.g. 0.4.0) matching your release installation
+# Set to the target release tag (as listed on GitHub Releases) matching your release installation
 export IMAGE_TAG="<RELEASE_VERSION>"
 
 make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents
@@ -1025,7 +1025,7 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+  helm install cert-manager jetstack/cert-manager --version v1.21.4 \
     --namespace cert-manager \
     --create-namespace \
     --set crds.enabled=true
@@ -1038,7 +1038,7 @@ The Kubernetes Operator requires `cert-manager` (version `1.13.0+`) to generate 
   ```bash
   helm repo add jetstack https://charts.jetstack.io
   helm repo update
-  helm install cert-manager jetstack/cert-manager --version v1.21.3 \
+  helm install cert-manager jetstack/cert-manager --version v1.21.4 \
     --namespace cert-manager \
     --create-namespace \
     --set crds.enabled=true \
@@ -1058,7 +1058,7 @@ ssh-keygen -q -t ed25519 -N '' -C kube-agents-shell-sandbox -f "$KEY_DIR/id_ed25
 kubectl create secret generic platform-agent-secrets \
   --namespace kubeagents-system \
   --from-literal=GEMINI_API_KEY="your-gemini-api-key" \
-  --from-literal=API_SERVER_KEY="your-api-server-key" \
+  --from-literal=API_SERVER_KEY="$(openssl rand -hex 32)" \
   --from-literal=ANTHROPIC_API_KEY="your-anthropic-api-key" \
   --from-literal=OPENAI_API_KEY="your-openai-api-key" \
   --from-literal=SESSION_KV_API_KEY="$(openssl rand -hex 32)" \
@@ -1255,7 +1255,7 @@ injects into every agent pod — so nothing else sets them:
 ```bash
 kubectl set env deployment/kubeagents-controller-manager -n kubeagents-system \
   PLATFORM_AGENT_IMAGE=registry.example.com/kube-agents/platform-agent:latest \
-  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.1
+  FLUENT_BIT_IMAGE=registry.example.com/kube-agents/fluent-bit:5.2.2
 ```
 
 The Helm chart does this for you when a registry prefix

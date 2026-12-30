@@ -76,6 +76,7 @@ rules:
       - "docs/site/package-lock.json"
       - "docs/site/astro.config.mjs"
       - "docs/site/tsconfig.json"
+      - "docs/site/install-bootstrap.sh"
       - "docs/site/public/**"
     why: "docs-deploy runs npm ci and the build on these and publishes the site users fetch install.sh from via curl|bash -- a dependency or config swap here is a supply-chain edit, the workflows-are-supply-chain reasoning one artifact downstream"
 

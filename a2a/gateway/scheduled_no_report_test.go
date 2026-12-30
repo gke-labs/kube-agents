@@ -58,6 +58,8 @@ func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
 			t.Parallel()
 			logs := &lockedBuffer{}
 			tr := startTriggerRigWithLogger(t, nil, slog.New(slog.NewTextHandler(logs, nil)))
+			// The run had a cluster to audit, so its cause is no listing's.
+			listAClusterFor(t, tr)
 			tr.g.schedules = settledSource(storedReportSchedule())
 			tr.g.reportStore = &fakeReportStore{answer: answer}
 			s := goodScheduleSubmit()
@@ -361,7 +363,7 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	if m == nil {
 		t.Fatal("AgentScheduleRun.Reason's kubebuilder pattern was not found in agentschedule_types.go")
 	}
-	for _, cause := range []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope} {
+	for _, cause := range []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope, scheduledCauseScopeListingUnavailable} {
 		if !regexp.MustCompile(string(m[1])).MatchString(cause) {
 			t.Fatalf("%q does not match the operator's reason pattern %s", cause, m[1])
 		}
@@ -605,7 +607,7 @@ func TestTheRunCausesAreTheSharedList(t *testing.T) {
 	if err := json.Unmarshal(raw, &want); err != nil {
 		t.Fatal(err)
 	}
-	if got := []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope}; strings.Join(got, ",") != strings.Join(want, ",") {
+	if got := []string{scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope, scheduledCauseScopeListingUnavailable}; strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("the gateway's no-report causes = %v, want the shared list %v", got, want)
 	}
 }

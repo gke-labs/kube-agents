@@ -104,6 +104,15 @@ func (g *driftGuard) isDrifted() bool {
 	return g.drifted
 }
 
+// createdAt is the bucket's created time as the last check that read it
+// found it, zero before one has. The signed-since gate holds only for this
+// bucket (capability.SignedSinceGate).
+func (g *driftGuard) createdAt() time.Time {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.created
+}
+
 // isChecked reports whether any check has read the bucket's config.
 func (g *driftGuard) isChecked() bool {
 	g.mu.Lock()

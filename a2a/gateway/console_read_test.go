@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math/big"
@@ -38,6 +39,8 @@ var crPS = NewPseudonymizer([]byte("console-read-salt"))
 type crKeys struct {
 	key *rsa.PrivateKey
 	v   *identitytoken.Verifier
+	// cfg is the setting v was built from, for a rig's gateway.
+	cfg *ConsoleIdentityConfig
 }
 
 func newCRKeys(t *testing.T) *crKeys {
@@ -50,11 +53,12 @@ func newCRKeys(t *testing.T) *crKeys {
 	doc, _ := json.Marshal(map[string]any{"keys": []map[string]any{
 		{"kty": "RSA", "kid": crKid, "n": enc(k.N.Bytes()), "e": enc(big.NewInt(int64(k.E)).Bytes())},
 	}})
-	v, err := newConsoleIdentityVerifier(&ConsoleIdentityConfig{Config: identitytoken.Config{Issuer: crIssuer, Audiences: []string{crAudience}, JWKS: doc}}, slog.Default())
+	cfg := &ConsoleIdentityConfig{Config: identitytoken.Config{Issuer: crIssuer, Audiences: []string{crAudience}, JWKS: doc}}
+	v, err := newConsoleIdentityVerifier(cfg, slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &crKeys{key: k, v: v}
+	return &crKeys{key: k, v: v, cfg: cfg}
 }
 
 func (k *crKeys) token(t *testing.T, sub string, claims map[string]any) string {
@@ -76,7 +80,7 @@ func (k *crKeys) token(t *testing.T, sub string, claims map[string]any) string {
 }
 
 func crPerson(sub string) *TaskRequester {
-	return &TaskRequester{Backend: consoleBackend, Subject: requesterSubject(crPS, consoleBackend, consolePersonPrefix+sub)}
+	return &TaskRequester{Backend: consoleBackend, Subject: requesterSubject(crPS, consoleBackend, consolePersonPrefix+consolePersonID(crIssuer, sub))}
 }
 
 type fakeConsoleReader struct {
@@ -84,6 +88,9 @@ type fakeConsoleReader struct {
 	states map[string]ConversationState
 	// reports holds each bucket's records by key, written at FinishedAt.
 	reports map[string]map[string]*ScheduledReport
+	// revisions overrides a record's revision by key (default: its
+	// FinishedAt in nanoseconds).
+	revisions map[string]uint64
 	// tiers is the explicit tier membership, by requester.
 	tiers map[TaskRequester]string
 	// reportErr fails the key listing; readErr fails reading the record
@@ -93,6 +100,15 @@ type fakeConsoleReader struct {
 	readErrKey string
 	// titles turns channel titles on (Gateway.channelTitles).
 	titles bool
+	// runs holds each run's events by addressee/taskID for the run op;
+	// runErr fails every run read.
+	runs   map[string][]*lib.Envelope
+	runErr error
+	// kept holds each run steps bucket's raw records by key; keptErr
+	// fails every read of one, and keptReads counts the reads by bucket.
+	kept      map[string]map[string]string
+	keptErr   error
+	keptReads map[string]int
 }
 
 func (f fakeConsoleReader) channelTitles() bool { return f.titles }
@@ -102,8 +118,22 @@ func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]repor
 		return nil, f.reportErr
 	}
 	var out []reportKey
+	seen := map[uint64]string{}
 	for k, r := range f.reports[bucket] {
-		out = append(out, reportKey{key: k, written: r.FinishedAt})
+		// A record's revision is its write's place in the bucket: by
+		// default its FinishedAt, which every fixture keeps unique; a
+		// test that rewrites a record sets revisions.
+		rev := uint64(r.FinishedAt.UnixNano())
+		if v, ok := f.revisions[k]; ok {
+			rev = v
+		}
+		if other, dup := seen[rev]; dup || rev == 0 {
+			// A bucket's revisions are unique and above zero; a fixture
+			// that breaks that would test the fake, not the cursor.
+			panic(fmt.Sprintf("fake report bucket: %q and %q share revision %d (or it is zero)", k, other, rev))
+		}
+		seen[rev] = k
+		out = append(out, reportKey{key: k, revision: rev})
 	}
 	return out, nil
 }
@@ -232,7 +262,7 @@ func TestTheConsoleReadRefusesWithoutAGoodToken(t *testing.T) {
 func TestAConsoleConversationIsOwnedByItsFirstVerifiedTurnAlone(t *testing.T) {
 	g := &Gateway{ps: crPS, log: slog.Default()}
 	verified := func(sub string) InboundMessage {
-		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub}
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: consolePersonID(crIssuer, sub), AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub)}
 	}
 	shared := InboundMessage{Backend: consoleBackend, AuthorID: consoleAuthor}
 
@@ -278,7 +308,7 @@ func TestTheConsoleAdapterAttributesAFrameOnlyToAVerifiedToken(t *testing.T) {
 	}
 	a.SetIdentityVerifier(keys.v)
 	msg, _, ok = a.inbound(frame(keys.token(t, "alice", nil)))
-	if !ok || msg.ConsolePerson != "alice" || msg.AuthorID != consolePersonPrefix+"alice" {
+	if !ok || msg.ConsolePerson != consolePersonID(crIssuer, "alice") || msg.AuthorID != consolePersonPrefix+consolePersonID(crIssuer, "alice") {
 		t.Fatalf("a good token: ok=%v person=%q author=%q", ok, msg.ConsolePerson, msg.AuthorID)
 	}
 	msg, notice, ok := a.inbound(frame(other.token(t, "alice", nil)))
@@ -304,10 +334,10 @@ func TestAVerifiedConsoleTurnOwnsItsConversationThroughTheTurnPath(t *testing.T)
 	conv := "console:" + crTokenA
 	turn := func(sub, id string) InboundMessage {
 		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
-			AuthorID: consolePersonPrefix + sub, ConsolePerson: sub, MessageID: id, Text: "hello from " + sub}
+			AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub), ConsolePerson: consolePersonID(crIssuer, sub), MessageID: id, Text: "hello from " + sub}
 	}
 	r.adapter.inbox <- turn("alice", "m1")
-	alice := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(r.g.ps, consoleBackend, consolePersonPrefix+"alice")}
+	alice := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(r.g.ps, consoleBackend, consolePersonPrefix+consolePersonID(crIssuer, "alice"))}
 	waitFor(t, "alice owns the conversation", func() bool {
 		rec, err := r.g.reg.Get(ctx, conv)
 		return err == nil && rec != nil && rec.Owner != nil && *rec.Owner == alice && len(rec.Tasks) == 1
@@ -465,7 +495,7 @@ func TestALaterMessageDoesNotClaimAConversationWhoseOpeningTurnWaitsAtTheCap(t *
 	g := &Gateway{ps: crPS, log: slog.Default()}
 	g.capQueue = []*capWaiter{{key: key}}
 	verified := func(sub string, retry uint64) InboundMessage {
-		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub, capRetry: retry}
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: consolePersonID(crIssuer, sub), AuthorID: consolePersonPrefix + consolePersonID(crIssuer, sub), capRetry: retry}
 	}
 	rec := &SessionRecord{Key: key}
 	if _, ok := g.consoleOwnerCheck(rec, verified("bob", 0)); !ok || rec.Owner != nil {

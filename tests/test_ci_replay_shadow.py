@@ -164,6 +164,11 @@ def _resolve(**overrides):
     return values, proc.stderr
 
 
+# The flags a presubmit's collect_shadow.py --seed-once call carries, as before the lane's seed retries: pinned so
+# the presubmit seed path stays byte-identical (test_it_fetches_the_listed_cases_with_the_bases_scripts_then_seeds).
+PRESUBMIT_SEED_FLAGS = ("--namespace", "--selector", "--container", "--bucket", "--kind", "--build", "--mode",
+                        "--keep-dir", "--cache-subdir", "--seed-dir", "--seed-once", "--context")
+
 class ResolveTest(unittest.TestCase):
     def test_false_turns_it_off_anywhere(self):
         for job_type in (None, "presubmit", "periodic"):
@@ -1276,6 +1281,9 @@ class PrepareLaneCacheTest(_LifecycleBase):
         self.assertIn(f"--night-out {night.group(1)} ", calls[0])
         self.assertIn("--seed-once", calls[1])
         self.assertIn("--mode replay", calls[1])
+        # The lane retries a pod whose seed failed (collect_shadow.py --seed-retries); a presubmit never does.
+        self.assertIn("--seed-retries 2", calls[1])
+        self.assertEqual(calls[1].split().count("--seed-retries"), 1)
 
     def test_a_proxy_not_installed_in_replay_mode_stops_the_lane(self):
         for overrides in ({"FAKE_DEPLOYED": "shadow"}, {"FAKE_DEPLOYED": ""}, {"FAKE_KUBECTL_FAIL": "1"}):
@@ -1923,6 +1931,10 @@ class PreparePresubmitCacheTest(_PresubmitScriptsBase):
         self.assertEqual((seed_pairs["--kind"], seed_pairs["--mode"], seed_pairs["--seed-dir"]),
                          ("presubmit", "replay", pairs["--dest"]))
         self.assertIn("--seed-once", seed)
+        # The presubmit seed is what it was before the lane's retries: the same flags, no --seed-retries, so a
+        # failed seed warns and the run goes on as before (the collector seeds the pod at its next pass).
+        self.assertNotIn("--seed-retries", seed)
+        self.assertEqual(sorted(t for t in seed if t.startswith("--")), sorted(PRESUBMIT_SEED_FLAGS), seed)
         self.assertEqual((values["seed-dir"], values["keep-dir"]), (pairs["--dest"], seed_pairs["--keep-dir"]))
         self.assertTrue(values["collector"].endswith("/base/hack/replay-proxy/collect_shadow.py"), values["collector"])
         self.assertNotIn("WARNING", proc.stderr)
@@ -2727,18 +2739,55 @@ class PrerecordScopeTest(_LifecycleBase):
         self.assertIn("rc=0", proc.stdout, proc.stderr)
         self.assertEqual(flags["--checks"].split(","), ["check_iam"])
         self.assertEqual(flags["--enforce"], "none")
+        # Without the verifier the IAM check reads nothing and passes, so the claim would follow a check that
+        # checked nothing.
+        self.assertEqual(flags["--verifier"], "/v.py")
         self.assertTrue(flags["--report"].endswith("/replay-preclaim-check.json"))
-        self.assertEqual(flags["--context"], "gke_p_us-central1_platform-agent-host")
 
     def test_a_pre_claim_check_that_cannot_run_returns_non_zero(self):
-        # --enforce none: a finding never fails it, so any non-zero exit is the check failing to run (a crash, or
-        # the outer timeout), and the periodic gives the project back before it claims.
-        for code in ("1", "124"):
+        # --enforce none: a finding never fails it, so any non-zero exit is the check failing to run (1 a crash,
+        # 2 its own budget running out, 124 the outer timeout), and the periodic gives the project back before it
+        # claims.
+        for code in ("1", "2", "124"):
             with self.subTest(code=code):
                 proc, _, _ = self._call('rc=0; replay_preclaim_check kubeagents-system "$ARTIFACTS" || rc=$?',
                                         EVAL_REPLAY_RERECORD="true", FAKE_PRERECORD_EXIT=code)
                 self.assertIn("rc=1", proc.stdout, proc.stderr)
                 self.assertIn("goes back without a claim", proc.stderr)
+
+    def _preclaim_script(self, **env):
+        # The script itself, beside a stand-in ci-env.sh that records the call it makes.
+        d = self.tmp / "preclaim"
+        d.mkdir(exist_ok=True)
+        shutil.copy(_ROOT / "hack" / "ci-replay-preclaim-check.sh", d / "ci-replay-preclaim-check.sh")
+        calls = d / "calls"
+        calls.unlink(missing_ok=True)
+        (d / "ci-env.sh").write_text(
+            "dump_prow_artifacts_on_failure() { [ $? -eq 0 ] || echo trap >> \"$PRECLAIM_CALLS\"; }\n"
+            "get_cluster_credentials() { echo \"creds $*\" >> \"$PRECLAIM_CALLS\"; }\n"
+            "replay_preclaim_check() { echo \"check $*\" >> \"$PRECLAIM_CALLS\"; return \"${FAKE_PRECLAIM_RC:-0}\"; }\n")
+        env.setdefault("ARTIFACTS", str(self.artifacts))
+        env = {k: v for k, v in env.items() if v is not None}
+        proc = subprocess.run([shutil.which("bash"), str(d / "ci-replay-preclaim-check.sh")], capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS,
+                              env=_env(PRECLAIM_CALLS=str(calls), **env))
+        return proc, calls.read_text().splitlines() if calls.exists() else []
+
+    def test_the_pre_claim_script_runs_only_in_the_re_record_and_runs_the_check(self):
+        for value in ("", "false"):
+            with self.subTest(EVAL_REPLAY_RERECORD=value):
+                proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD=value)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertFalse([c for c in calls if c.startswith("check")], calls)
+        proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD="true", TARGET_NAMESPACE="ns")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, [f"check ns {self.artifacts}"], "one check, and no cluster credentials fetched")
+        # The defaults the periodic relies on: it sets neither TARGET_NAMESPACE nor ARTIFACTS for this step.
+        proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD="true", TARGET_NAMESPACE=None, ARTIFACTS=None)
+        self.assertEqual(calls, ["check kubeagents-system /tmp/artifacts"], proc.stderr)
+        proc, calls = self._preclaim_script(EVAL_REPLAY_RERECORD="true", FAKE_PRECLAIM_RC="1")
+        self.assertNotEqual(proc.returncode, 0, "a check that could not run stops the periodic before it claims")
+        self.assertIn("trap", calls, "a failed step still dumps its diagnostics")
 
     def test_the_pre_claim_and_post_deploy_sets_split_all_nine_checks(self):
         sys.path.insert(0, str(_ROOT / "hack" / "replay-proxy"))

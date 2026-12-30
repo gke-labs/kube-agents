@@ -7,8 +7,8 @@ description: "Eval-driven development workflow: running the red-to-green devops-
 # Eval-driven development
 
 [`AGENTS.md`](../../AGENTS.md) owns the rule: a change to what an agent does starts from a
-failing eval case and ends with that case passing and registered, unless an exemption below
-applies. This file holds the mechanics.
+failing eval case and ends with that case passing and registered, unless an exemption or the
+deferral below applies. This file holds the mechanics.
 Change the rule in `AGENTS.md`; change how it is done here.
 
 ## When it applies
@@ -40,6 +40,27 @@ records, under **Live validation**: its unit tests; a live or replay check again
 where it is registered, the runs (or the replay), and the nightly or prow record checked. That's
 more than the one line the exemptions above take.
 
+One more route stands until Hermes is removed: the **Hermes-removal deferral**. It covers a
+pull request that closes or advances an issue labelled `hermes` (Hermes runtime and removal
+work) and whose change ships behind a built-in schedule row that doesn't replace its Hermes job
+yet (a `-canary` row), so nothing it changes is live when it merges: a skill, script, broker
+route or wording that a live job or agent also uses is live. Such a pull request
+may land its eval case as a linked follow-up issue, named in its body under **Live
+validation**. The pull request that flips that row to replace the Hermes job closes the
+follow-up: it carries the case, red against `main` with the row not yet flipped and three
+greens against its own branch with the row flipped, as "What the pull request records" lists.
+A row that acts only once Hermes yields its job reads and stays quiet beside the running Hermes
+job, and an install turns its Hermes cron off (`spec.schedules.hermesCron: Disabled`) only once
+the release replaces every job on the roster, so its live half can't be graded at the flip. Going
+live also removes the canary row. For such a row the canary half is graded before the flip, on
+`main`'s canary row doing its real read: red against a build without the deferred change, three
+greens against `main`. The flip pull request records those runs, and it is the one change live on
+merge that doesn't carry its live case. The live half is graded on the first install that sets
+`hermesCron` to `Disabled`; a red there sets it back to `Enabled`, which returns every job to
+Hermes cron.
+Any other change that is live when it merges, wording a live agent reads among them, still
+carries its case in its own pull request. The deferral ends when Hermes is removed.
+
 The loop needs a dev project with kube-agents installed ([`INSTALL.md`](../../INSTALL.md)),
 refreshed to the commit under test: build the images with `deploy/docker/cloudbuild-ci.yaml`
 (`gcloud builds submit` in your project, as `hack/ci-deploy.sh` does), then point the install at
@@ -62,8 +83,8 @@ against GitHub also need the runner's read token
 them the run cannot clone, mint or read, which is broken, not red. A stock install sandboxes the
 agent, which the harness's `kubectl port-forward` cannot reach;
 [`bench/README.md`](../../bench/README.md#sandboxed-installs) has the ways round that. Outside the
-two agent-behaviour exemptions above there is no path around the loop: a pull request that changes
-agent behaviour without eval evidence or an exemption record is not ready for review; being one
+two agent-behaviour exemptions and the Hermes-removal deferral above there is no path around the loop: a pull request that changes
+agent behaviour without eval evidence, an exemption record or a deferral's follow-up issue is not ready for review; being one
 change in a stack is not an exception, and "What does not count" says why.
 
 ## The loop
@@ -81,9 +102,11 @@ cd bench && uv sync
 export PROJECT_ID=<gcp project> CLUSTER_NAME=<cluster> AGENT_CLUSTER_CONTEXT=<kubectl context>
 export BENCH_TF_ROOT=./tf
 export GCP_PROJECT_ID="$PROJECT_ID"   # the judge: Vertex AI through your gcloud ADC, as in CI
-PLATFORM_AGENT_TOKEN=$(kubectl --context "$AGENT_CLUSTER_CONTEXT" get secret platform-agent-secrets \
-  -n kubeagents-system -o jsonpath='{.data.API_SERVER_KEY}' | base64 --decode) \
-  JUDGE_PROVIDER=google JUDGE_MODEL=<judge model> \
+export AGENT_INJECT_TOKEN=$(kubectl --context "$AGENT_CLUSTER_CONTEXT" get secret platform-agent-a2a-inject \
+  -n kubeagents-system -o jsonpath='{.data.token}' | base64 --decode)
+export PLATFORM_AGENT_TOKEN=$(kubectl --context "$AGENT_CLUSTER_CONTEXT" get secret platform-agent-secrets \
+  -n kubeagents-system -o jsonpath='{.data.API_SERVER_KEY}' | base64 --decode)
+JUDGE_PROVIDER=google JUDGE_MODEL=<judge model> \
   uv run devops-bench ./tasks/<id> --agent-type kubeagents
 ```
 
@@ -91,11 +114,19 @@ Without `GCP_PROJECT_ID` the judge fails to construct (`No API key was provided`
 still needs the judge even though only the deterministic checks decide.
 
 Every CI lane, the blocking presubmit and the nightlies, grades the install through the A2A
-gateway's inject door, so that is the lane a case goes red or green on. Add the two exports
-`hack/ci-eval-pr.sh` makes there: `AGENT_TRANSPORT=inject`, and `AGENT_INJECT_TOKEN` from the
-`token` key of the `platform-agent-a2a-inject` Secret in the same namespace. A case on
-`hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is moved off that list; run it
-over the agent API, without the two exports, and say so in the pull request. The card-wait stopped ask (`[bench:stop-in-card-wait]`) also needs `AGENT_A2A_DOOR_TOKEN`, from the
+gateway's inject door, so that is the lane a case goes red or green on, and it is the harness's
+default transport: with `AGENT_TRANSPORT` unset a local run takes the same door, and needs
+`AGENT_INJECT_TOKEN`, from the `token` key of the `platform-agent-a2a-inject` Secret in the same
+namespace (without it every run that would take the door is recorded as infrastructure, and the
+error says so).
+The card-wake replay no longer reads `PLATFORM_AGENT_TOKEN`: its turns run inside the agent pod,
+posted to the pod's own API server through `kubectl exec` (#10235). The token remains for the
+scale and sized-fleet runs and the gitops pilot, which still take the agent API (#11042 moves the
+pilot to the inject door), and for any run with `AGENT_TRANSPORT=api`. A case on `hack/eval/inject-lane-exclusions.txt` runs on no CI lane until it is
+moved off that list; run it over the agent API with `AGENT_TRANSPORT=api`, and say so in the pull
+request. `bench/README.md`, "Running evals", lists what a run on the default measures differently
+from one on `api` (the answer is what the relay posted; tokens carry no cached split; one task
+budget, `AGENT_INJECT_TIMEOUT`; `AGENT_CONVERSATION_ID` is not honoured). The card-wait stopped ask (`[bench:stop-in-card-wait]`) also needs `AGENT_A2A_DOOR_TOKEN`, from the
 `token` key of the `platform-agent-a2a-door` Secret, which the lane turns on; without it the run is
 infrastructure. The lane also appends
 the GitHub-write safeguard in `hack/eval/inject-lane-safeguards.yaml` to every task, so a case that
@@ -196,7 +227,8 @@ you are about to close.
 ## What the pull request records
 
 Under **Testing → Live validation** in the template, which for a change to agent behaviour
-is this loop and nothing less, unless one of the two agent-behaviour exemptions applies:
+is this loop and nothing less, unless one of the two agent-behaviour exemptions or the
+Hermes-removal deferral applies:
 
 - the case id, and whether it is new or existing;
 - red: the install and the `main` commit it ran against, the failing check's name, and the run's
@@ -204,19 +236,20 @@ is this loop and nothing less, unless one of the two agent-behaviour exemptions 
   a dev run's directory is shared with the reviewer who asks, off GitHub);
 - green: the three runs' build ids or directory paths against the branch's build;
 - where the case is registered, or the exemption (one line, or the fuller record the two
-  agent-behaviour exemptions take).
+  agent-behaviour exemptions take), or, for the Hermes-removal deferral, the follow-up issue
+  that will carry the case.
 
 ## What does not count
 
-Outside the two agent-behaviour exemptions in "When it applies":
+Outside the two agent-behaviour exemptions and the Hermes-removal deferral in "When it applies":
 
 - A unit test with a mocked model. That is a test; it goes where
   [`AGENTS.md`](../../AGENTS.md) "Where Tests Go" says, and it does not replace the case.
 - A case run once, or a green you did not see. Three passing runs, observed.
 - A red you did not see. If you cannot run the case before the change, you do not know it tests
   the change.
-- A case deferred to another pull request in a stack, in either direction. The change merges with
-  this pull request, so the case merges with it. "The next one carries it" is a hand-off nobody has
+- A case deferred to another pull request in a stack, in either direction. The change merges
+  with this pull request, so the case merges with it. "The next one carries it" is a hand-off nobody has
   accepted, and two bodies that each point at the other leave `main` holding a change no case
   covers. No form of the hand-off survives: the sibling would have to merge first for the case to
   reach `main` at all, and once it has, the case is registered there and step 1 is available to you

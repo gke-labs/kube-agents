@@ -750,6 +750,12 @@ class Forge:
     # always belongs to an account, so "" raises `IdentityUnknown` and the
     # ownership checks refuse, not skip.
     identity_required = False
+    #: Whether a proposal's `updated` timestamp advances on every activity
+    #: (reviews, comments, pushes). False on forges whose pull-request listing
+    #: carries no server-maintained activity timestamp (Azure DevOps), so
+    #: `vcs_readings` re-reads open proposals' details rather than treating a
+    #: matching `updated` value as unchanged.
+    proposal_updated_tracks_activity = True
     # The paths at which this kind of forge reads a CODEOWNERS file, by the
     # forge's own documentation. Empty for a kind that the broker has no
     # paths for, which `vcs_broker.unattended_write_codeowners_refusal`

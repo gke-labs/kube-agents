@@ -118,10 +118,12 @@ func TestAssertion19_SurvivesServerRestart(t *testing.T) {
 
 	// A server stop with no lame duck: every connection drops.
 	s1.Shutdown()
+	release := holdPort(t, o.Port)
 	waitFor(t, 10e9, "disconnect logged", func() bool { return capture.contains("nats disconnected") })
 
 	// The same client port and store dir, so the client reconnects to the
 	// server it knew and finds its stream and consumer there.
+	release()
 	bustest.Restart(t, o, s1)
 
 	waitFor(t, 15e9, "reconnect logged", func() bool { return capture.contains("nats reconnected") })
@@ -188,10 +190,12 @@ func TestAssertion20_ReconnectNoGapDedupHolds(t *testing.T) {
 	waitFor(t, 5e9, "pre-restart delivery", func() bool { return col.count() == 3 })
 
 	s1.Shutdown()
+	release := holdPort(t, o.Port)
 	waitFor(t, 10e9, "disconnect logged", func() bool { return capture.contains("nats disconnected") })
 
 	// The same client port and store dir, so the client reconnects to the
 	// server it knew and finds its stream and consumer there.
+	release()
 	s2 := bustest.Restart(t, o, s1)
 
 	// Published before waiting for the consumer's reconnect: the no-gap half.

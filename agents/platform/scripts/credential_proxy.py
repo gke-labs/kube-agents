@@ -9,10 +9,13 @@ import cluster_metadata_scope
 import config_connector_metadata
 import container_metadata
 import instance_metadata
+import monitoring_exclusion
 import codecs
 import collections
 import contextlib
+import copy
 import ctypes
+import errno
 import hashlib
 import hmac
 import http.client
@@ -66,6 +69,7 @@ import proposal_listing
 import providers
 import repo_ref
 import schedule_tool
+import tier_permissions
 import scope_exclude
 import scope_policy
 import scoped_sa_pool
@@ -236,7 +240,7 @@ KUBECTL_HOST_HINT_UNNAMED = (
 # the command passing command_policy). The read is the one
 # capacity-obtainability's "A. Quota Verification" and the stockout SOP's
 # Remediation Feasibility Gate give; keep the three in step. Profile callers
-# never get the line: task confinement admits no `alpha services quota` read.
+# never get the line: their confined run (_execute_confined) does not add it.
 GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
 # The field the describe's output must carry as a list, in `-o json` or the
 # default YAML. Collectors read an exit-0 describe without one as a failed read
@@ -310,7 +314,7 @@ KUBECTL_TIMEOUT_FLAGS = ("--request-timeout", "--timeout")
 # object (a kind in a namespace, a name prefix, several names) unless
 # `--show-events` is on the command line; 1.35 printed them. The sandbox and
 # worker images restore the default with a preferences file, which cannot help
-# here: this kubectl runs with preferences off (KUBECTL_KUBERC=false, below).
+# here: this kubectl runs with preferences off (KUBERC=off, below).
 # So the executor adds the flag to a `describe` whose caller gave no form of
 # it. See `_kubectl_with_describe_events`.
 KUBECTL_DESCRIBE_VERB = "describe"
@@ -1019,6 +1023,73 @@ API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
 API_RELAY_UPSTREAM_PORT = 443
+# Outbound HTTPS relay connections (Cloud API and watcher K8s) honor the
+# HTTPS_PROXY and NO_PROXY variables that spec.proxy sets on the broker
+# container. `mcp_external_transport.proxy_for` reads them: the broker has one
+# reader of the proxy URL and of NO_PROXY, with the rule of Go's `httpproxy`
+# that the gateway and kube-proxy use. What is here is the form of the tunnel
+# request for an IPv6 target, and the parts of the wildcard the 502 names.
+RELAY_HOST_LABEL_SEPARATOR = "."
+RELAY_EXEMPT_WILDCARD_PREFIX = "*."
+IPV6_HOST_BRACKETS = "[]"
+IPV6_HOST_OPEN = "["
+IPV6_HOST_CLOSE = "]"
+IPV6_HOST_MARK = ":"
+HTTPS_PROXY_TUNNEL_PORT_SEPARATOR = ":"
+HTTPS_PROXY_TUNNEL_HOST_HEADER = "Host"
+API_RELAY_PROXIED_ATTR = "_kube_agents_via_proxy"
+# The Cloud API relay verifies upstream Google API certificates against the
+# image's public roots only, never against SSL_CERT_FILE (spec.proxy.caBundleRef),
+# unless the operator explicitly opts it in via CLOUD_API_RELAY_CA_BUNDLE_ENV
+# (rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true).
+SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
+CLOUD_API_RELAY_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
+API_RELAY_TLS_VERIFY_FAILED_CODE = "UPSTREAM_TLS_VERIFY_FAILED"
+API_RELAY_OPT_IN_FIELD = "spec.proxy.trustCABundleForCloudAPIRelay"
+API_RELAY_EXEMPT_WILDCARD = "*.googleapis.com"
+# Suffixes whose hosts have more than one label in front, so the 502 names the
+# wildcard of the suffix and not of the parent of the host: a GKE DNS endpoint
+# is `gke-<id>.<location>.gke.goog`, and the field text, values.yaml and the
+# upgrade table tell the admin to exempt `*.gke.goog`.
+API_RELAY_EXEMPT_KNOWN_SUFFIXES = ("gke.goog",)
+# The text of the 502 UPSTREAM_TLS_VERIFY_FAILED: `{host}` is the upstream,
+# `{exempt}` the wildcard to exempt at the proxy, `{field}` the opt-in. It
+# names no proxy address. The first is for an install with the opt-in unset.
+# The second is for an install that set the opt-in and whose bundle did not
+# load: "set the field" is no remedy there.
+API_RELAY_TLS_INSPECTION_MESSAGE = (
+    "TLS certificate verification for {host} failed against the public roots "
+    "through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+    "Exempt {exempt} from TLS inspection at the proxy, or set "
+    "{field}: true to trust spec.proxy.caBundleRef for the "
+    "Cloud API relay (which lets the proxy read the relay's access token)."
+)
+API_RELAY_TLS_INSPECTION_BUNDLE_UNLOADABLE_MESSAGE = (
+    "TLS certificate verification for {host} failed against the public roots "
+    "through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+    "{field} is set, but the CA bundle of spec.proxy.caBundleRef could not be loaded, "
+    "so the relay verifies against the public roots only. Check that the Secret holds "
+    "PEM certificates and restart the credential broker, or exempt {exempt} from TLS "
+    "inspection at the proxy."
+)
+# OpenSSL X509_V_ERR_* verify codes indicating an unknown/rejected CA issuer
+# chain (distinct from hostname/IP mismatch 62/64 or certificate expiry 9/10).
+X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT = 2
+X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN = 19
+X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY = 20
+X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE = 21
+X509_V_ERR_CERT_UNTRUSTED = 27
+X509_V_ERR_CERT_REJECTED = 28
+API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES = frozenset({
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT,
+    X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT,
+    X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN,
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+    X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE,
+    X509_V_ERR_CERT_UNTRUSTED,
+    X509_V_ERR_CERT_REJECTED,
+})
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
@@ -1112,6 +1183,12 @@ WATCHER_CHUNK_IDLE_TAIL = frozenset({b"", b"\r", b"\r\n"})
 WATCHER_WAIT_READY = "ready"
 WATCHER_WAIT_PEER_CLOSED = "peer_closed"
 WATCHER_WAIT_MAX_ELAPSED = "max_elapsed"
+# Linux reports POLLRDHUP on a TCP socket whose peer sent FIN (entering
+# CLOSE_WAIT) while omitting POLLHUP; platforms without POLLRDHUP use 0 and
+# fall back to POLLIN plus a non-blocking MSG_PEEK EOF check.
+WATCHER_TCP_POLLRDHUP = getattr(select, "POLLRDHUP", 0)
+WATCHER_UPSTREAM_POLL_EVENTS = select.POLLIN | select.POLLHUP | select.POLLERR
+WATCHER_UNIX_CLIENT_POLL_EVENTS = select.POLLHUP | select.POLLERR
 # Forwarded from the caller when it has this shape: client-go negotiates JSON or
 # protobuf with it.
 WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
@@ -1133,6 +1210,19 @@ WATCHER_K8S_TIMEOUT_CODE = "UPSTREAM_TIMEOUT"
 WATCHER_K8S_TIMEOUT_ERROR = "the API server did not answer within the relay deadline"
 WATCHER_K8S_UNRELAYABLE_CODE = "UPSTREAM_UNRELAYABLE"
 WATCHER_K8S_UNRELAYABLE_ERROR = "the upstream answer could not be relayed"
+WATCHER_UNREADABLE_SCOPE_RULES = frozenset(
+    {scope_exclude.RULE_EXCLUDE_UNREADABLE, scope_exclude.RULE_HOLD_UNREADABLE}
+)
+WATCHER_GCP_BLOCKED_LOG = "%s blocked request_id=%s rule=%s"
+WATCHER_GCP_SCOPE_REFUSAL_LOG = "%s scope refusal request_id=%s rule=%s"
+WATCHER_GCP_UPSTREAM_CODED_LOG = "%s upstream coded request_id=%s status=%d"
+WATCHER_GCP_MONITORING_UNPARSEABLE_LOG = "%s unparseable monitoring response request_id=%s"
+WATCHER_GCP_MONITORING_PARTIAL_CODE = "MONITORING_EXECUTION_ERRORS"
+WATCHER_GCP_MONITORING_PARTIAL_ERROR = (
+    "the upstream monitoring response reported execution errors and was not relayed"
+)
+WATCHER_GCP_MONITORING_PARTIAL_LOG = "%s partial monitoring response request_id=%s"
+WATCHER_GCP_CONTENT_TYPE_HEADER = "Content-Type"
 # The header the shim's get-credentials check sends on its one relay read
 # (credential_proxy_client.GET_CREDENTIALS_CHECK_HEADER, held equal by a test).
 # It only narrows: with it, a clusters-get for a cluster that
@@ -1172,6 +1262,13 @@ API_RELAY_QUERY_SHAPE = re.compile(
 # `timeSeries` filter with an aggregation and several groupBy fields is well
 # under 2 KiB.
 API_RELAY_MAX_QUERY_BYTES = 8 * 1024
+# Rebuilt watcher Monitoring queries can expand raw query characters (such as
+# `/`) into 3-byte `%XX` sequences; enforce the same 8 KiB request-URL ceiling
+# on the rebuilt query before forwarding upstream.
+WATCHER_GCP_REBUILT_QUERY_TOO_LONG = (
+    f"the rebuilt query is longer than {API_RELAY_MAX_QUERY_BYTES} bytes; "
+    f"use fewer clusters or a shorter pageToken"
+)
 # The `code` a 400 carries, per part of the request that was not in normal
 # form, so a caller can tell which of its own inputs to correct.
 API_RELAY_BAD_HOST = "API_RELAY_BAD_HOST"
@@ -1233,6 +1330,9 @@ MCP_RELAY_REPLY_CODED = (
 # own with the exception type, never its message.
 MCP_RELAY_REPLY_UNREADABLE = ("UPSTREAM_UNREADABLE", "the upstream reply could not be read")
 MCP_RELAY_REPLY_UNREADABLE_LOG = "mcp reply unreadable request_id=%s type=%s"
+# The `error` text of the MCP relay's answer to a request whose body is shorter
+# than its Content-Length. The Cloud API relay answers the same text.
+MCP_RELAY_BODY_NOT_ARRIVED = "the request body did not arrive"
 # The audit-report routes' lines for a redacted answer, and their refusal for
 # an answer that `redact_reply_body` cannot process: a 502 with no content of
 # the store, and a line with the exception type, never its message.
@@ -1692,6 +1792,27 @@ VCS_REQUESTS_METRIC = "kubeagents_vcs_requests_total"
 VCS_VERB_LABEL = "verb"
 VCS_PROVIDER_LABEL = "provider"
 VCS_PROVIDER_NONE = "none"
+# Task confinement verdicts (#11217): one per profile caller's exec request, at
+# task_confinement.confine. admitted is a credentialed run, admitted-local a
+# local-only one (Confined.isolated); refused is a confinement refusal,
+# refused-denylist one the credential denylist answered instead
+# (ConfinementRefusal.policy_argv matched). The flag label is the flag a
+# refusal for another project, location, cluster or scope named
+# (task_confinement.CONFINEMENT_FLAGS), LABEL_OTHER for every other refusal,
+# and CONFINEMENT_FLAG_NONE on an admit. Closed sets, so no target value or
+# path reaches a series. Refusals after an admit (a project task's kubeconfig,
+# an excluded or held target) and the API relay's own check are not counted here.
+TASK_CONFINEMENT_METRIC = "kubeagents_task_confinement_total"
+CONFINEMENT_OUTCOME_LABEL = "outcome"
+CONFINEMENT_FLAG_LABEL = "flag"
+CONFINEMENT_ADMITTED = "admitted"
+CONFINEMENT_ADMITTED_LOCAL = "admitted-local"
+CONFINEMENT_REFUSED = "refused"
+CONFINEMENT_REFUSED_DENYLIST = "refused-denylist"
+CONFINEMENT_OUTCOMES = frozenset({
+    CONFINEMENT_ADMITTED, CONFINEMENT_ADMITTED_LOCAL, CONFINEMENT_REFUSED, CONFINEMENT_REFUSED_DENYLIST,
+})
+CONFINEMENT_FLAG_NONE = "none"
 # The forge-call budget's series (`forge_budget`): API calls the broker sent to
 # a forge, by the priority of the job that asked and the provider; calls the
 # broker held for budget, by priority; and each request quota a provider last
@@ -1710,6 +1831,22 @@ VCS_RESOURCE_LABEL = "resource"
 # jobs that report one), and the age of the oldest kept listing, absent until
 # a repository has one.
 VCS_FORGE_JOB_LAG_METRIC = "kubeagents_vcs_forge_job_lag_seconds"
+# The pace series (`forge_budget.Pace`), for a forge that reports no request
+# quota and is paced at the assumed figure: the figure and where it came from,
+# the managed repositories on the forge and the figure they need, the forge's
+# rate-limit refusals in the last hour, and the two warnings as 0 or 1. By
+# provider, of its hosts the one with a warning raised, then the one that
+# needs most. The watched gauge has no label: how long the budget has watched,
+# under an hour of which a warning that is absent is not yet known to be over.
+# The operator sets its ForgePaceBehind and ForgePaceRefused conditions from them.
+VCS_FORGE_PACE_WATCHED_METRIC = "kubeagents_vcs_forge_pace_watched_seconds"
+VCS_FORGE_PACE_CALLS_METRIC = "kubeagents_vcs_forge_pace_calls_per_hour"
+VCS_FORGE_PACE_REPOSITORIES_METRIC = "kubeagents_vcs_forge_pace_repositories"
+VCS_FORGE_PACE_NEEDED_METRIC = "kubeagents_vcs_forge_pace_needed_calls_per_hour"
+VCS_FORGE_PACE_REFUSALS_METRIC = "kubeagents_vcs_forge_pace_refusals"
+VCS_FORGE_PACE_WARNING_METRIC = "kubeagents_vcs_forge_pace_warning"
+VCS_PACE_SOURCE_LABEL = "source"
+VCS_PACE_WARNING_LABEL = "warning"
 VCS_FORGE_PROPOSAL_LISTING_AGE_METRIC = "kubeagents_vcs_forge_proposal_listing_oldest_age_seconds"
 VCS_JOB_LABEL = "job"
 # The managed repositories that have no listing and would be counted at the
@@ -1724,6 +1861,9 @@ VCS_NONE_REASON_LABEL = "reason"
 # repository. A refused request, the listing being off included, adds none.
 VCS_FORGE_PROPOSAL_LISTING_UNKNOWN_METRIC = "kubeagents_vcs_forge_proposal_listing_unknown_answers_total"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
+DECISION_MEMORY_PRS_SCANNED_METRIC = "kubeagents_decision_memory_prs_scanned_total"
+PROPOSAL_LIST_VERB = "proposal-list"
+PROPOSALS_RESULT_FIELD = "proposals"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
 DECISION_MEMORY_VERDICT_WARN = "warn"
@@ -1972,8 +2112,10 @@ AUDIT_STATUS_BUSY = "busy"
 # started, the trigger's name and its origin. Each value is a claim of the
 # caller's verified task credential, never a value of the request. The exec
 # route, the Cloud API relay, the version-control route, the MCP relay, the
-# audit-report store, the schedule tool's route and the findings read routes
-# write them, and so does the refusal line of a task credential's route list.
+# audit-report store, the schedule tool's route, the findings read and write
+# routes, the sa-role-watch reads, the upgrade-readiness watch's reads, the
+# listing-none watch's read and the weekday recap helper's events read write
+# them, and so does the refusal line of a task credential's route list.
 # A caller with no task gets none: one with no credential, and one whose
 # credential is claims-only, which ProfileTaskGate.admit admits as no task.
 TASK_AUDIT_TASK_KEY = "task"
@@ -2019,7 +2161,21 @@ AUDIT_REPORT_AUDIT_SUBCOMMANDS = {"GET": "get", "PUT": "put", "DELETE": "delete"
 # (initialize, ping, tools/list, the initialized notification) is `completed`.
 SCHEDULE_AUDIT_TOOL = "schedule"
 SCHEDULE_AUDIT_REFUSAL_RULES = frozenset(
-    {schedule_tool.RULE_NOT_AVAILABLE, schedule_tool.RULE_TOOL, schedule_tool.RULE_METHOD, schedule_tool.RULE_UNREADABLE}
+    {
+        schedule_tool.RULE_NOT_AVAILABLE,
+        schedule_tool.RULE_TOOL,
+        schedule_tool.RULE_METHOD,
+        schedule_tool.RULE_UNREADABLE,
+        # Refused here without asking the gateway (a credential that names a
+        # cluster), and a call the relay could not get answered: neither is
+        # the gateway's answer, so both are refusals. schedule_tool.RULE_RELAYED,
+        # the gateway's own answer, is a completed call.
+        schedule_tool.RULE_TARGETED,
+        schedule_tool.RULE_UNANSWERED,
+        # A call whose arguments the relay refused as malformed (its 400), or
+        # the broker couldn't encode as plain JSON: the caller's input.
+        schedule_tool.RULE_MALFORMED,
+    }
 )
 # The audit vocabulary of a request that the route list of a verified task
 # credential refuses (`_admit_task`): the tool is one fixed word, and the
@@ -2058,6 +2214,9 @@ PROFILE_WRITE_BRANCH_LOG_LENGTH = 256
 # so the two cannot drift apart.
 RULE_EXECUTABLE_ALLOWLIST = "executable.allowlist"
 RULE_CALLER_EXECUTABLE = "caller.executable-role"
+# A profile task's kubectl, refused because its tier has its own permissions,
+# which only kube-proxy can check request by request (tier_permissions; #9367).
+RULE_TIER_PERMISSIONS = tier_permissions.RULE_TIER_PERMISSIONS
 # Appended to the executable refusal (this rule, or executable.allowlist once
 # kubectl leaves the exec route) when the shell sends kubectl. The current sandbox
 # image runs stock kubectl against kube-proxy and never sends it here, so the
@@ -2143,15 +2302,59 @@ LOG_MSEC_FORMAT = "%s.%03dZ"
 # k8s-event-watcher readiness from its metrics port on loopback.
 AGENT_API_SCOPE_PATH = "/api/scope"
 AGENT_API_FLEET_SCOPE_FILE = "fleet_scope.json"
+# Match fleet_scope_targets.LISTING_MAX_JSON_BYTES so any real fleet scope
+# snapshot is accepted while an agent-written multi-GiB file on /opt/data
+# cannot OOM the agent-api-auth container.
+AGENT_API_FLEET_SCOPE_MAX_BYTES = 16 * 1024 * 1024
 AGENT_API_WORKSPACE_ROOT_ENV = "CREDENTIAL_PROXY_WORKSPACE_ROOT"
 AGENT_API_HERMES_HOME_ENV = "HERMES_HOME"
 AGENT_API_DEFAULT_WORKSPACE_ROOT = "/opt/data"
 AGENT_API_PROFILES_DIR = "profiles"
 AGENT_API_RESERVED_PROFILES = frozenset({"default", "platform", "tse"})
 AGENT_API_PROFILE_CONFIG_FILE = "config.yaml"
+# Cluster profile config.yaml files are a few KiB; 1 MiB matches the broker's
+# single-file cap (GIT_CONFIG_MAX_BYTES / AUDIT_REPORT_MAX_BYTES).
+AGENT_API_PROFILE_CONFIG_MAX_BYTES = 1 << 20
 AGENT_API_PROFILE_SCAFFOLD_FILE = "profile.yaml"
 AGENT_API_PROFILE_USER_MD_FILE = "USER.md"
 AGENT_API_CLUSTER_IDENTITY_KEY = "cluster_identity"
+# GCP project IDs (<=30), GKE cluster names (<=40), and locations (<=64) fit
+# comfortably inside 256 chars; capping each field prevents 1,024 cached
+# profiles with 1 MiB plain strings from pinning ~1 GiB in memory.
+AGENT_API_IDENTITY_FIELD_MAX_CHARS = 256
+# Cap the directory entries scanned under profiles/ (matching
+# audit_report_store.MAX_DIR_ENTRIES) so an agent creating excessive entries
+# cannot stall GET /api/scope or OOM memory.
+AGENT_API_MAX_PROFILE_ENTRIES = 4096
+AGENT_API_YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+AGENT_API_YAML_ALIAS_PREFIX = "*"
+AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES = 8
+AGENT_API_FILE_READ_CHUNK_BYTES = 64 * 1024
+# O_NOFOLLOW refuses symlinks on each component beneath workspace_root;
+# O_DIRECTORY refuses non-directory traversal steps; O_NONBLOCK keeps a FIFO
+# planted under an agent-writable name from blocking open() before fstat can
+# reject non-regular files.
+_AGENT_API_ROOT_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_DIR_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_FILE_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AGENT_API_SKIP_PROFILE_ERRNOS = frozenset({errno.ENOTDIR, errno.ENOENT, errno.ELOOP, errno.EMLINK})
+_AGENT_API_INVALID_PATH_COMPONENTS = frozenset({"", ".", ".."})
 AGENT_API_EVENT_WATCHER_ENABLED_ENV = "EVENT_WATCHER_ENABLED"
 AGENT_API_EVENT_WATCHER_ENABLED_DEFAULT = "true"
 AGENT_API_EVENT_WATCHER_METRICS_PORT_ENV = "EVENT_WATCHER_METRICS_PORT"
@@ -2176,11 +2379,12 @@ AGENT_API_METRIC_LOCATION_LABEL = "location"
 AGENT_API_METRIC_PROFILE_LABEL = "profile"
 AGENT_API_METRIC_NO_PROFILE_VALUE = "-"
 AGENT_API_EVENT_WATCHER_DIRECT_PROFILE = "direct"
+AGENT_API_EVENT_WATCHER_SCOPE_PROFILE_PREFIX = "scope-"
 AGENT_API_FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 AGENT_API_IDENTITY_CACHE_MAX_ENTRIES = 1024
 _PROMETHEUS_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 _PROFILE_IDENTITY_CACHE_LOCK = threading.Lock()
-_PROFILE_IDENTITY_CACHE: dict[tuple[str, int, int], dict[str, str] | None] = {}
+_PROFILE_IDENTITY_CACHE: dict[tuple[int, int, int, int], dict[str, str] | None] = {}
 
 
 def probe_gce_universe_domain_answer(
@@ -3102,8 +3306,8 @@ DEFAULT_CREDENTIAL_PROXY_CHAT_AUDIENCE = "kubeagents-credential-proxy-chat"
 # 401, "audience not known", rather than with some other role's reach.
 DEFAULT_CREDENTIAL_PROXY_MCP_AUDIENCE = "kubeagents-credential-proxy-mcp"
 
-# The scope publisher's audience (#4119). A Job with no gcloud of its
-# own: it runs five read-only lookups through /v1/exec, and scope_policy holds
+# The scope publisher's audience (#4119). A Job with no Google credential of
+# its own: it runs five read-only lookups through /v1/exec, and scope_policy holds
 # it to them. Bound to its callers both ways, and conferred to nobody when no
 # callers are named, as the mcp audience is.
 DEFAULT_CREDENTIAL_PROXY_SCOPE_AUDIENCE = "kubeagents-credential-proxy-scope"
@@ -3153,6 +3357,20 @@ TEAMS_INBOUND_ROLE_METHOD = "POST"
 # kubectl and gcloud, each call confined to the cluster its task's credential
 # names (task_confinement). Unset means the role is never conferred.
 DEFAULT_CREDENTIAL_PROXY_PROFILE_AUDIENCE = "kubeagents-credential-proxy-profile"
+# Session KV's audience (docs/designs/platform-as-profile-operator-side.md,
+# question 1). Session KV stays in the agent's pod when Hermes leaves it, and
+# sends its two reports with this audience in the place of the chat one. The
+# broker accepts it one release before an operator renders a token for it, so
+# no operator names it to this broker: it is this fixed value, conferred on
+# every serviceaccount broker (build_authenticator). No variable sets it. The
+# operator reserves each variable that names an audience against
+# spec.deployment.env (mergeCredentialProxyEnv), and one that this broker read
+# before an operator reserved it would be a CR's to set. No callers list binds
+# it either, for the same reason, and the watcher audience has none: Session
+# KV runs as the ServiceAccount that also presents the chat and the watcher
+# audiences. A caller that this audience admits is one that the chat audience
+# admits, and the chat role reaches both of this role's routes.
+DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE = "kubeagents-credential-proxy-session-kv"
 
 # The roles a caller can hold, named by which Pod holds them.
 CALLER_ROLE_SHELL = "shell"
@@ -3209,6 +3427,10 @@ CALLER_ROLE_CURATOR = "curator"
 # (#7066)) drop the install's excluded clusters and their nodes. The
 # platform agent's own shell keeps the full list: its upgrade-readiness watch
 # grades an excluded cluster's versions from it, as the exclusion's docs say.
+# The watch's own broker route (upgrade_readiness_watch_answer) gives a
+# helpers-profile run of that script the same unfiltered list, cut to its
+# version fields (UPGRADE_READINESS_WATCH_CLUSTER_FIELDS, names included), by
+# the broker's fixed argv rather than this relay.
 # The scope role is left out too: its lookups are the reconcile's own, matched
 # token for token (scope_policy.SHAPES), and the reconcile leaves excluded
 # clusters out by itself.
@@ -3217,6 +3439,24 @@ LISTING_FILTERED_ROLES = frozenset({CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE})
 # (v1/projects/<project>/..., v3/projects/<project>/...).
 API_RELAY_PROJECT_SEGMENT = 2
 CALLER_ROLE_TEAMS_INBOUND = "teams-inbound"
+# Session KV. Its two reports and nothing else: POST on DIAL_PATH, the autonomy
+# dial's level, and POST on TRACK_RECORD_PATH, the post-merge counts. These are
+# the routes that Session KV calls with its own token (dial_state.report_level,
+# dial_state.report_track_record). Not the chat relays, not the MCP relay, not
+# the Pub/Sub relay, which the chat role reaches for Hermes. One more sender of
+# that token in Session KV is off this list, slack_blocks_post.post (POST on
+# /v1/chat/slack/api): the chat role has that route for the chat relays, and
+# the call runs only with SLACK_RELAY_URL set, which the operator does not
+# render.
+CALLER_ROLE_SESSION_KV = "session-kv"
+# What the session-kv role reaches: these exact paths, by this method
+# (_role_permits).
+SESSION_KV_ROLE_ROUTES = frozenset({DIAL_PATH, TRACK_RECORD_PATH})
+SESSION_KV_ROLE_METHOD = "POST"
+# The roles that may send those two reports: the chat role, whose token Session
+# KV sends while the operator renders no token of its own audience, and the
+# session-kv role. ROUTE_ROLES and the two handlers' own checks read this.
+SESSION_KV_REPORT_ROLES = (CALLER_ROLE_CHAT, CALLER_ROLE_SESSION_KV)
 
 # The TokenReview user.extra key under which the API server names the Pod a
 # projected token is bound to.
@@ -3231,9 +3471,10 @@ TOKEN_REVIEW_POD_UID_EXTRA = "authentication.kubernetes.io/pod-uid"
 # compose. Never logged; a verified credential is logged by its jti.
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
 
-# Every role that exists, for the table check below. Note that two of them
-# nest: "chat" is a substring of "a2a-chat". Nothing here may compare roles in
-# a way that cannot tell those two apart.
+# Every role that exists, for the table check below. Note that two pairs of
+# them nest: "chat" is a substring of "a2a-chat", and "session" of
+# "session-kv". Nothing here may compare roles in a way that cannot tell the
+# two of a pair apart.
 CALLER_ROLES = (
     CALLER_ROLE_SHELL,
     CALLER_ROLE_CHAT,
@@ -3246,6 +3487,7 @@ CALLER_ROLES = (
     CALLER_ROLE_A2A_REPORTS,
     CALLER_ROLE_CURATOR,
     CALLER_ROLE_TEAMS_INBOUND,
+    CALLER_ROLE_SESSION_KV,
 )
 
 # The roles whose `/v1/exec` output the broker passes through
@@ -3517,6 +3759,8 @@ SNAPSHOT_MANAGED_ONLY_REFUSALS: Mapping[str, str] = types.MappingProxyType({
     CALLER_ROLE_CURATOR: "the curator caller may snapshot only managed repositories",
     CALLER_ROLE_PROFILE: "a profile caller may snapshot only managed repositories",
 })
+# The verb that `_dispatch_vcs_post` hands the roles of `_clone_roles`.
+CLONE_VERB = "clone"
 
 
 def vcs_snapshot_is_managed_only(role: str, verb: str) -> bool:
@@ -3580,8 +3824,16 @@ PROFILE_API_RELAY_TASK_PROJECT_NUMBER = (
     " project by its ID, so a profile caller on this task gets no such read"
 )
 PROFILE_API_RELAY_UNFILTERED = (
-    "this install excludes clusters, and the broker has no filter for a Monitoring or Trace read"
-    " that leaves an excluded cluster out, so a profile caller gets no such read"
+    "this install excludes clusters, and the broker has no filter for this Monitoring or Trace read"
+    " that leaves an excluded cluster out, so a profile caller gets no such read; a timeSeries read"
+    " anchored to the task's cluster is admitted"
+)
+# A profile caller's timeSeries read while the install excludes a cluster, in a
+# form monitoring_exclusion doesn't admit (#10271).
+RULE_PROFILE_MONITORING_UNANCHORED = "caller.profile-monitoring-unanchored"
+PROFILE_API_RELAY_UNANCHORED = (
+    "this install excludes clusters, so a profile caller's timeSeries read must be anchored to the"
+    " task's cluster"
 )
 # Query keys that can name a project other than the one in the path, or charge
 # another project: the fields that the path binds (`name`, `parent`, and the
@@ -3683,9 +3935,13 @@ def profile_api_relay_refusal(
     for the keys that the relay strips), and each key, decoded once, has the
     form of PROFILE_API_RELAY_QUERY_KEY_FORM; the read names its project by ID; the
     project is the task's project; the task's target is not excluded or held,
-    as on the exec route; and a Monitoring or Trace read, for which the broker
-    has no filter that leaves an excluded cluster out, is refused while the
-    install excludes one.
+    as on the exec route; and while the install excludes a cluster, a
+    timeSeries read is admitted only in the anchored form of
+    monitoring_exclusion (its answer is filtered too, profile_answer_refusal),
+    metricDescriptors, which carry no series, are admitted (their answer cut
+    to Google's own metrics), and each other
+    Monitoring or Trace read, for which the broker has no filter that leaves
+    an excluded cluster out, is refused.
 
     The hold is on the project that the read names. A Monitoring read on the
     scoping project of a metrics scope can also return the series of the
@@ -3718,10 +3974,51 @@ def profile_api_relay_refusal(
     try:
         exclusions.check(target.project, target.location, target.cluster)
         if rule_id != api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions.log_exclusion_clause() is not None:
-            return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
+            if rule_id == monitoring_exclusion.TIMESERIES_RULE:
+                try:
+                    monitoring_exclusion.rebuilt_query(query, target.project, target.location, target.cluster)
+                except monitoring_exclusion.Unanchored as exc:
+                    return RULE_PROFILE_MONITORING_UNANCHORED, f"{PROFILE_API_RELAY_UNANCHORED}: {exc}"
+            elif rule_id != monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
+                return scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED
     except scope_exclude.ExcludedCluster as exc:
         return exc.rule, str(exc)
     return None
+
+
+def profile_answer_refusal(
+    principal: Any, rule_id: str, exclusions: "scope_exclude.Exclusions",
+) -> tuple["ClusterTarget | None", tuple[str, str] | None]:
+    """At answer time, for a profile caller's relay read other than Logging:
+    the target whose series the answer is cut to, and why the answer is
+    refused instead, if it is.
+
+    The target is not None only for a timeSeries or metricDescriptors read
+    while the install excludes a cluster: monitoring_exclusion.filtered_answer
+    then passes only that target's series, and filtered_descriptors only the
+    descriptors of Google's own metrics. The scope and hold files are read again here, so an
+    edit that lands during the read is held to: an excluded or held target, or
+    a file the broker can't read, refuses the answer, and so does an exclusion
+    that appeared during a Monitoring or Trace read this module has no filter
+    for. Each other role, and the Logging read (whose body carried the
+    clause), gets (None, None).
+    """
+    if getattr(principal, "role", "") != CALLER_ROLE_PROFILE or rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+        return None, None
+    target = getattr(principal, "task_target", None)
+    if not isinstance(target, ClusterTarget):
+        return None, None
+    try:
+        exclusions.check(target.project, target.location, target.cluster)
+        if exclusions.log_exclusion_clause() is None:
+            return None, None
+    except scope_exclude.ExcludedCluster as exc:
+        return None, (exc.rule, str(exc))
+    if rule_id == monitoring_exclusion.TIMESERIES_RULE:
+        return target, None
+    if rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE:
+        return target, None
+    return None, (scope_exclude.RULE_EXCLUDED_CLUSTER, PROFILE_API_RELAY_UNFILTERED)
 
 
 def withheld_log_namespaces(workload: str, environ: Mapping[str, str]) -> frozenset[str] | None:
@@ -4007,8 +4304,8 @@ def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
     passes a trigger that binds none); and a row for the stream in the table
     of streams that names the verb.
 
-    Nothing calls this yet. The broker has no write route to the findings queue;
-    the change that adds the write route asks this ahead of the table of streams.
+    findings_write_permitted asks this ahead of the allowlist and the table of
+    streams.
     """
     name = getattr(trigger, "name", None)
     bound = getattr(trigger, "stream", "")
@@ -4551,6 +4848,26 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # itself, matched whole or with "/" after it (_route_matches), and the
     # handler answers 404 to anything REPORT_CREDENTIAL_ROUTES does not match.
     (AUDIT_REPORTS_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE, CALLER_ROLE_A2A_REPORTS)),
+    # The sa-role-watch helper's three reads (#5622), each run by the broker
+    # with a fixed argv: the profile role's alone, and within it a report
+    # credential of that script on the helpers profile alone
+    # (report_sa_role_watch_permits, _handle_sa_role_watch).
+    (credential_proxy_client.SA_ROLE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The upgrade-readiness watch's two reads (#5622), the same way: the
+    # profile role's alone, and within it a report credential of that script
+    # on the helpers profile alone (report_upgrade_readiness_watch_permits,
+    # _handle_upgrade_readiness_watch).
+    (credential_proxy_client.UPGRADE_READINESS_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The listing-none watch's one read (#5622), the same way: the profile
+    # role's alone, and within it a report credential of that script on the
+    # helpers profile alone (report_listing_none_watch_permits,
+    # _handle_listing_none_watch).
+    (credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
+    # The weekday recap helper's one read of the events ledger, relayed to the
+    # findings listener: the profile role's alone, and within it a report
+    # credential of that script on the helpers profile alone
+    # (report_eod_report_permits, _handle_eod_report).
+    (credential_proxy_client.EOD_REPORT_ROUTE_PREFIX, (CALLER_ROLE_PROFILE,)),
     # The findings read routes, relayed to the findings listener on the
     # gateway pod. The profile role alone, and findings_read_permitted decides
     # each read. No trailing slash: the list route is the prefix itself. The
@@ -4574,14 +4891,16 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # _dispatch_vcs_post.
     ("/v1/vcs/", (CALLER_ROLE_SHELL, CALLER_ROLE_MCP, CALLER_ROLE_PROFILE, CALLER_ROLE_CURATOR)),
     # The autonomy dial's level (vcs_broker.dial_level), reported from the agent
-    # pod after an install admin's pick. The chat role alone: the agent pod holds
+    # pod after an install admin's pick. The chat role: the agent pod holds
     # that token and the sandbox the model drives does not, so no command the
-    # model runs can move the dial, in either direction.
-    (DIAL_PATH, (CALLER_ROLE_CHAT,)),
+    # model runs can move the dial, in either direction. And the session-kv
+    # role, Session KV's own (SESSION_KV_REPORT_ROLES); _role_permits holds
+    # that role to POST on the exact path, which this prefix cannot say.
+    (DIAL_PATH, SESSION_KV_REPORT_ROLES),
     # Post-merge clean-merge/revert counts per (repo, kind), reported from the
     # agent pod's Session KV server so the broker stamps fix PR bodies
-    # deterministically without trusting model self-report.
-    (TRACK_RECORD_PATH, (CALLER_ROLE_CHAT,)),
+    # deterministically without trusting model self-report. The same two roles.
+    (TRACK_RECORD_PATH, SESSION_KV_REPORT_ROLES),
 )
 
 # The failure kind a 5xx on a route family counts under, keyed by the family
@@ -4846,6 +5165,12 @@ _REPORT_REPORT = rf"{REPORT_REPORT_PREFIX}[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?
 # `report-seed`): the state and report a live stream starts from, exported
 # once from the file store before it retires.
 REPORT_SEED_RUN = "seed"
+# The one stream the shell may seed (#10820): the upgrade retrospective's,
+# named exactly (upgrade_retrospective.AUDIT_ID; its canary stream is never
+# seeded). Every other stream starts from its own first run. The allowance
+# goes no later than the release that removes Hermes cron: a test in
+# test_audit_report_routes.py fails once hermesCronRemovalSince is set.
+REPORT_SEED_STREAM = "upgrade-retrospective"
 _REPORT_STREAM = f"{AUDIT_REPORTS_PREFIX}/{_REPORT_AUDIT_ID}/{_REPORT_STORE_KEY}"
 # How deep a store key is unescaped before it is refused: it is escaped at most
 # twice (a non-GitHub path inside the key), so a fixed point past this is hostile.
@@ -4859,16 +5184,20 @@ REPORT_STORE_KEY_REFUSED_PARTS = frozenset({"", ".", ".."})
 # ["", "v1", "audit-reports", <audit id>, <store key>, ...]. The list route has none.
 REPORT_STORE_KEY_SEGMENT = 4
 
-# Every (method, path) a report credential reaches, and nothing else: a default-
-# deny allowlist. A report credential (task_credential.REPORT_TIER) names no
+# Every (method, path) a report credential reaches, and nothing else, except the
+# version-control read verbs (report_vcs_read_permits), the sa-role-watch reads
+# (report_sa_role_watch_permits), the upgrade-readiness watch's
+# (report_upgrade_readiness_watch_permits), the listing-none watch's
+# (report_listing_none_watch_permits) and the weekday recap's events read
+# (report_eod_report_permits): a default-deny allowlist. A report credential (task_credential.TaskClaims.report_only) names no
 # target, so it confines nothing, and on any route that confines by target
 # (/v1/exec, the relays) it would read as a task with no cluster. So it is
 # refused on every route not listed here, by ``report_credential_permits``,
 # before any route runs; a route added to the broker later is refused to it
 # until it is added here by name. Matched whole against the raw request path:
-# no query string, no trailing slash, no extra segment. The findings read
-# routes are the one other list at the same gate (FINDINGS_READ_ROUTES, with
-# their own permit function).
+# no query string, no trailing slash, no extra segment. The findings read and
+# write routes are two more lists at the same gate (FINDINGS_READ_ROUTES and
+# FINDINGS_WRITE_ROUTES, each with its own permit function).
 REPORT_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # The streams the store holds, for report_status and report_query.
     ("GET", re.compile(AUDIT_REPORTS_PREFIX)),
@@ -4930,6 +5259,44 @@ REPO_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 def repo_read_credential_permits(method: str, path: str) -> bool:
     """Whether a repository-read credential may make this request (REPO_READ_CREDENTIAL_ROUTES)."""
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
+
+
+# Every (method, path) an audit-report-read credential
+# (task_credential's ``audit_report_read_only``,
+# docs/designs/platform-as-profile-persona.md row 12) reaches, and nothing
+# else: a default-deny allowlist, as the two above. Six reads of the
+# audit-report store: the stream list, one stream's latest, its run index, one
+# run, and one run's state and report records. No PUT and no DELETE is here,
+# and nor is the run-start record or the declared-intent record of a run,
+# which a run reads back about itself. The credential names no target, so it
+# is refused on every route not listed here, by
+# ``audit_report_read_credential_permits``, before any route runs; a route
+# added to the broker later, or to REPORT_CREDENTIAL_ROUTES, is refused to it
+# until it is added here by name. Matched whole against the raw request path:
+# no query string, no trailing slash, no extra segment. Behind the list,
+# report_read_permitted decides the read by the credential's profile.
+AUDIT_REPORT_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("GET", re.compile(AUDIT_REPORTS_PREFIX)),
+    ("GET", re.compile(f"{_REPORT_STREAM}/latest")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_RUN_STAMP}")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_STATE}")),
+    ("GET", re.compile(f"{_REPORT_STREAM}/runs/{_REPORT_REPORT}")),
+)
+
+
+def audit_report_read_credential_permits(method: str, path: str) -> bool:
+    """Whether an audit-report-read credential may make this request (AUDIT_REPORT_READ_CREDENTIAL_ROUTES).
+
+    The request must also be one that a report credential may make
+    (report_credential_permits), which holds the store key of the path to a
+    plain one: this list is never wider than that one.
+    """
+    if not any(
+        method == allowed and pattern.fullmatch(path) for allowed, pattern in AUDIT_REPORT_READ_CREDENTIAL_ROUTES
+    ):
+        return False
+    return report_credential_permits(method, path)
 
 
 # The version-control verbs of an unattended write, each by name: the three
@@ -5065,8 +5432,9 @@ AUDIT_REPORT_STORE_DEADLINE_SECONDS = 15.0
 REPORT_STORE_PATH_SEPARATOR = "%2F"
 REPORT_NO_FORGE_REPO = "no_forge/local"
 REPORT_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
-# task_credential.TRIGGER_ORIGINS and TRIGGER_SCHEDULE_SOURCE, mirrored so the
-# decision imports nothing that needs `cryptography`.
+# task_credential.TRIGGER_ORIGIN_BUILTIN and TRIGGER_SCHEDULE_SOURCE, mirrored so
+# the decision imports nothing that needs `cryptography`. The store takes the
+# builtin origin alone: a migrated schedule's trigger (#9880) binds no stream.
 REPORT_TRIGGER_ORIGIN = "builtin"
 REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 
@@ -5078,9 +5446,27 @@ REPORT_TRIGGER_SCHEDULE_SOURCE = "schedule"
 # here, on its listed profile, keeps the audit-report routes alone. Reads
 # only: a listed schedule reaches no write, no ``/v1/exec`` and no relay, and
 # on a project repository the planner-only gate (project_read_refusal) still
-# decides. Empty, so nothing reaches these reads until a later release lists
-# a schedule, a release after the broker and client learn to read it.
-REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})
+# decides. Each fleet-audit built-in is listed, on the fleet-audit profile, as
+# its flip is prepared, in its own pull request a release before the flip.
+# Today it lists the compliance audit, the AI security audit, the fleet-wide
+# cost analysis, the obtainability audit, the security-patch audit and the
+# stockout audit, each keyed on its Hermes job's name (the operator's gate
+# row, hermesCronGates), which its built-in row will carry once a later
+# release adds it, a release before that audit's flip; the stockout audit
+# (stockout-prevention) has only its canary row so far, not its live one. No
+# canary is listed: not compliance-audit-canary, not ai-security-audit-canary,
+# not obtainability-audit-canary, not the security-patch audit's canary
+# (security-patch-orchestrator-canary), and not the stockout audit's
+# (stockout-prevention-canary), so a canary run's report
+# credential keeps the audit-report routes alone.
+REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({
+    "compliance-audit": "fleet-audit",
+    "ai-security-audit": "fleet-audit",
+    "fleet-wide-cost-analysis": "fleet-audit",
+    "obtainability-audit": "fleet-audit",
+    "security-patch-orchestrator": "fleet-audit",
+    "stockout-prevention": "fleet-audit",
+})
 
 
 def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:
@@ -5101,6 +5487,943 @@ def report_vcs_read_permits(task: Any, method: str, path: str) -> bool:
         return False
     return repo_read_credential_permits(method, path)
 
+
+# The sa-role-watch helper's reads (#5622): the helpers profile runs
+# sa_role_watch.py as a script, on a report credential, which names no target
+# and so can't use /v1/exec. These three GETs are its reads, each run by the
+# broker itself with a fixed argv, in its own install namespace
+# (PLATFORM_NAMESPACE_ENV), on its own credential: the caller sends no argv.
+# What each answers is cut to what the script reads (SA_ROLE_WATCH_*_FIELDS,
+# sa_role_watch_policy_view), and a policy is read only for a project the
+# broker derives itself from the PlatformAgent (sa_role_watch_policy_scope).
+# Admitted only by report_sa_role_watch_permits; every other credential, and
+# a caller with none, is refused on them (_handle_sa_role_watch).
+SA_ROLE_WATCH_SCRIPT = "sa-role-watch"
+SA_ROLE_WATCH_PROFILE = "helpers"
+# The routes' switch: they answer only while this is "1". The chart sets it on
+# the broker (through the PlatformAgent CR's spec.deployment.env) where it also
+# renders the kube-agents-helpers-script-paths admission policy, which pins
+# the helpers profile the routes trust (kube-agents.helpersScriptPinShips).
+SA_ROLE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
+SA_ROLE_WATCH_ROUTES_ON = "1"
+# The executables the broker's own sa-role-watch reads run (execute_helper_read).
+SA_ROLE_WATCH_EXECUTABLES = frozenset({"gcloud", "kubectl"})
+SA_ROLE_WATCH_PREFIX = credential_proxy_client.SA_ROLE_WATCH_ROUTE_PREFIX
+SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE = credential_proxy_client.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE
+SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE = credential_proxy_client.SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE
+SA_ROLE_WATCH_IAM_POLICY_ROUTE = credential_proxy_client.SA_ROLE_WATCH_IAM_POLICY_ROUTE
+# A project id (plain, domain-scoped or a number), the only value the policy
+# route's one query parameter takes; matched whole, so no escape, `&` or `#`.
+SA_ROLE_WATCH_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z0-9][a-z0-9-]{0,62}")
+_SA_ROLE_WATCH_PROJECT_QUERY_RE = re.compile(
+    re.escape(credential_proxy_client.SA_ROLE_WATCH_PROJECT_QUERY) + "=(" + SA_ROLE_WATCH_PROJECT_RE.pattern + ")"
+)
+# The audit vocabulary of a helper read, for the sa-role-watch reads here and,
+# below, for the upgrade-readiness watch's reads and the listing-none watch's
+# read: the tool is one fixed word for each of these watches, and the
+# subcommand is the word of the read route, else
+# LABEL_OTHER (`helper_read_audit_subcommand`). The handler writes one record
+# at each of its exits (`_log_helper_read`): the status is the word of the
+# answer's HTTP status (`audit_report_audit_status`), AUDIT_STATUS_BUSY for a
+# read that gets no command slot, and AUDIT_STATUS_ABANDONED for one whose
+# caller hung up.
+SA_ROLE_WATCH_AUDIT_TOOL = "sa-role-watch"
+SA_ROLE_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
+    SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE: "platform-agent",
+    SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE: "service-accounts",
+    SA_ROLE_WATCH_IAM_POLICY_ROUTE: "iam-policy",
+})
+# The line of the audit record that `_log_helper_read` writes: the tool word,
+# the method, the caller, the status word of the record and the path. The path is caller text,
+# so it is the last word: it can't stand in front of a word the broker sets.
+HELPER_READ_LOG = "%s read %s principal=%s status=%s path=%s"
+# Longer than the default 64, so the line names the project of a read: the
+# longest target a route admits has 180 characters (the versions route and a
+# domain-scoped project id). The same 256 the Cloud API relay gives a path.
+HELPER_READ_PATH_LOG_LENGTH = 256
+# The statuses whose record of `_log_helper_read` is an info line. Each other
+# record of it is a warning line, so a broker that logs at the warning level
+# keeps the record of a refusal, of a failed read and of a read that got no slot.
+HELPER_READ_INFO_STATUSES = frozenset({AUDIT_STATUS_COMPLETED, AUDIT_STATUS_ABANDONED})
+
+
+def helper_read_audit_subcommand(path: str, words: Mapping[str, str]) -> str:
+    """The subcommand label of the audit record that `_log_helper_read` writes: the word of its route in ``words``, else LABEL_OTHER.
+
+    The path part in front of the query is matched whole. The label is a word
+    of ``words``, never a text of the path or of the query.
+    """
+    return words.get(path.split("?", 1)[0], LABEL_OTHER)
+
+
+def sa_role_watch_route(path: str) -> tuple[str, str | None] | None:
+    """(the route, the project) of a raw request path, or None for any other path.
+
+    The PlatformAgent and ServiceAccount routes are matched whole, with no
+    query; the policy route only with ``?project=<id>`` and nothing else. No
+    trailing slash, extra segment or escape is any of them.
+    """
+    route, sep, query = path.partition("?")
+    if route in (SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE, SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE):
+        return (route, None) if not sep else None
+    if route == SA_ROLE_WATCH_IAM_POLICY_ROUTE and sep:
+        match = _SA_ROLE_WATCH_PROJECT_QUERY_RE.fullmatch(query)
+        if match:
+            return route, match.group(1)
+    return None
+
+
+def sa_role_watch_routes_on() -> bool:
+    """Whether the sa-role-watch routes are switched on (SA_ROLE_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(SA_ROLE_WATCH_ROUTES_ENV, "") == SA_ROLE_WATCH_ROUTES_ON
+
+
+def report_sa_role_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make this sa-role-watch read.
+
+    Its trigger must be of origin builtin and name the script
+    SA_ROLE_WATCH_SCRIPT (the script claim), its profile must be
+    SA_ROLE_WATCH_PROFILE, and the request a GET of one of the three routes,
+    matched whole (sa_role_watch_route). None is permitted while the routes'
+    switch (SA_ROLE_WATCH_ROUTES_ENV) is not on.
+    """
+    if not sa_role_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", "") != REPORT_TRIGGER_ORIGIN:
+        return False
+    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != SA_ROLE_WATCH_PROFILE:
+        return False
+    return method == "GET" and sa_role_watch_route(path) is not None
+
+
+# What the PlatformAgent route keeps of each PlatformAgent: the fields
+# sa_role_watch.py reads, in their own shape. A key maps to True for a scalar
+# kept as it is, to a dict for an object cut the same way, or to a one-item
+# list for a list of objects each cut by that item. Anything else, and a value
+# of another type than the entry expects, is dropped.
+SA_ROLE_WATCH_WORKLOAD_IDENTITY_ANNOTATION = "iam.gke.io/gcp-service-account"
+SA_ROLE_WATCH_HELPER_LABEL = "app.kubernetes.io/name"
+SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "metadata": {"name": True},
+    "spec": {
+        "security": {
+            "serviceAccountName": True,
+            "serviceAccountAnnotations": {SA_ROLE_WATCH_WORKLOAD_IDENTITY_ANNOTATION: True},
+            "workloadIdentityFederation": {"audience": True, "serviceAccountEmail": True},
+            "scopedServiceAccountPool": {"serviceAccounts": [{"projectId": True, "serviceAccountEmail": True}]},
+        },
+        "integration": {
+            "googleChat": {"enabled": True, "projectId": True, "serviceAccountEmail": True},
+            "billingExport": {"jobProject": True},
+        },
+    },
+})
+# What the ServiceAccount route keeps of each ServiceAccount.
+SA_ROLE_WATCH_SERVICE_ACCOUNT_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "metadata": {
+        "name": True,
+        "namespace": True,
+        "annotations": {SA_ROLE_WATCH_WORKLOAD_IDENTITY_ANNOTATION: True},
+        "labels": {SA_ROLE_WATCH_HELPER_LABEL: True},
+    },
+})
+# The policy route's members kept beside the derived accounts: the two public
+# principals (sa_role_watch.PUBLIC_MEMBERS), compared lower-cased.
+SA_ROLE_WATCH_PUBLIC_MEMBERS = frozenset({"allusers", "allauthenticatedusers"})
+SA_ROLE_WATCH_SERVICE_ACCOUNT_MEMBER_PREFIX = "serviceAccount:"
+# What a kept binding's condition becomes: only that there is one. The script
+# reads a condition's presence and never its title or expression.
+SA_ROLE_WATCH_CONDITION_MARKER: Mapping[str, Any] = types.MappingProxyType({"present": True})
+# Each read's bound, and the plain answers its failures get: no command's
+# output reaches the caller on any failure.
+SA_ROLE_WATCH_READ_TIMEOUT_SECONDS = 60
+SA_ROLE_WATCH_READ_FAILED = "the read failed"
+SA_ROLE_WATCH_READ_TIMED_OUT = "the read timed out"
+SA_ROLE_WATCH_NO_NAMESPACE = "the broker has no install namespace"
+SA_ROLE_WATCH_PROJECT_REFUSED = "the project is not one the watch checks"
+RULE_SA_ROLE_WATCH_ROUTE = "caller.sa-role-watch-route"
+# A Kubernetes object name (DNS-1123 subdomain), as the namespace and the
+# ServiceAccount a read names must be.
+SA_ROLE_WATCH_OBJECT_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+RULE_SA_ROLE_WATCH_PROJECT = "sa-role-watch.project"
+
+
+def sa_role_watch_cut(value: Any, fields: Any) -> Any:
+    """``value`` cut to ``fields`` (SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS' shape); None when nothing of it is kept."""
+    if fields is True:
+        return value if value is None or isinstance(value, (str, bool, int, float)) else None
+    if isinstance(fields, list):
+        if not isinstance(value, list):
+            return None
+        return [cut for item in value if (cut := sa_role_watch_cut(item, fields[0])) is not None]
+    if not isinstance(value, dict):
+        return None
+    kept = {}
+    for key, sub in fields.items():
+        if key in value:
+            cut = sa_role_watch_cut(value[key], sub)
+            if cut is not None:
+                kept[key] = cut
+    return kept
+
+
+def sa_role_watch_list_view(listed: Any, fields: Mapping[str, Any]) -> dict:
+    """A kubectl list (``{"items": [...]}``) with each item cut to ``fields``."""
+    items = listed.get("items") if isinstance(listed, dict) else None
+    return {"items": [sa_role_watch_cut(item, fields) for item in items or [] if isinstance(item, dict)]}
+
+
+def sa_role_watch_policy_view(policy: Any, emails: set[str] | frozenset[str]) -> dict:
+    """An IAM policy cut to what sa_role_watch.roles_beyond_read_only reads of it.
+
+    A binding is kept only with a member that is ``serviceAccount:<email>``
+    for one of ``emails`` or a public principal, compared lower-cased as the
+    script compares them, and keeps only those members. A condition becomes
+    SA_ROLE_WATCH_CONDITION_MARKER. Every other key, the etag and the version
+    included, is dropped.
+    """
+    wanted = {(SA_ROLE_WATCH_SERVICE_ACCOUNT_MEMBER_PREFIX + email).lower() for email in emails}
+    bindings = []
+    for binding in (policy.get("bindings") if isinstance(policy, dict) else None) or []:
+        if not isinstance(binding, dict) or not isinstance(binding.get("role"), str):
+            continue
+        members = [
+            member
+            for member in binding.get("members") or []
+            if isinstance(member, str) and (member.lower() in wanted or member.lower() in SA_ROLE_WATCH_PUBLIC_MEMBERS)
+        ]
+        if not members:
+            continue
+        kept: dict[str, Any] = {"role": binding["role"], "members": members}
+        if binding.get("condition"):
+            kept["condition"] = dict(SA_ROLE_WATCH_CONDITION_MARKER)
+        bindings.append(kept)
+    return {"bindings": bindings}
+
+
+class SaRoleWatchReadFailed(Exception):
+    """One of the broker's own sa-role-watch reads failed; its text is a plain SA_ROLE_WATCH_READ_* answer."""
+
+
+def sa_role_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns: str) -> Callable[..., Any]:
+    """A reader for sa_role_watch's derivation functions, on the broker's own commands.
+
+    It answers the argvs those functions send, and only the ones the three
+    routes need: the PlatformAgents, one ServiceAccount and the ServiceAccount
+    list, in ``ns`` or ``<ns>-profiles``, and one project's policy. ``run``
+    runs a fixed argv with its bound (CommandExecutor.execute_helper_read).
+    Any other argv, a failure, a timeout, a cut answer or one that isn't JSON
+    raises SaRoleWatchReadFailed with a plain text.
+    """
+    namespaces = {ns, ns + "-profiles"}
+
+    def allowed(argv: list[str]) -> bool:
+        if argv[-2:] != ["-o", "json"] and argv[-1:] != ["--format=json"]:
+            return False
+        if argv[:3] == ["kubectl", "get", "platformagents.kubeagents.x-k8s.io"]:
+            return argv[3:] == ["-n", ns, "-o", "json"]
+        if argv[:3] == ["kubectl", "get", "serviceaccounts"]:
+            return len(argv) == 7 and argv[3] == "-n" and argv[4] in namespaces
+        if argv[:3] == ["kubectl", "get", "serviceaccount"]:
+            return len(argv) == 8 and argv[4:6] == ["-n", ns] and SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(argv[3]) is not None
+        if argv[:3] == ["gcloud", "projects", "get-iam-policy"]:
+            return len(argv) == 5 and SA_ROLE_WATCH_PROJECT_RE.fullmatch(argv[3]) is not None
+        return False
+
+    return helper_reader(run, allowed)
+
+
+# The helpers profile's script reads share their read loop and their plain
+# failures: each script's reader only says which fixed argvs its routes need.
+# HelperReadFailed is the failure for every such read; its text is a plain
+# SA_ROLE_WATCH_READ_* answer, never a command's output.
+HelperReadFailed = SaRoleWatchReadFailed
+
+
+class HelperReadTimedOut(HelperReadFailed):
+    """A helper read that ran out of its bound (its text is SA_ROLE_WATCH_READ_TIMED_OUT)."""
+
+
+class HelperReadAbandoned(HelperReadFailed):
+    """A helper read stopped because its caller hung up (its text is SA_ROLE_WATCH_READ_FAILED)."""
+
+
+def helper_reader(run: Callable[[list[str], int], "ExecutionResult"], allowed: Callable[[list[str]], bool]) -> Callable[..., Any]:
+    """A JSON reader on the broker's own commands, answering only argvs ``allowed`` admits.
+
+    ``run`` runs a fixed argv with its bound (CommandExecutor.execute_helper_read).
+    Any other argv, a failure, a timeout, a cut answer or one that isn't JSON
+    raises HelperReadFailed with a plain text.
+    """
+
+    def read(argv: list[str], *, timeout: float = SA_ROLE_WATCH_READ_TIMEOUT_SECONDS) -> Any:  # noqa: ARG001 - the broker's bound
+        argv = [str(word) for word in argv]
+        if not allowed(argv):
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+        try:
+            result = run(argv, SA_ROLE_WATCH_READ_TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 - every failure is one plain answer
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+        if result.timed_out:
+            raise HelperReadTimedOut(SA_ROLE_WATCH_READ_TIMED_OUT)
+        if getattr(result, "abandoned", False):
+            raise HelperReadAbandoned(SA_ROLE_WATCH_READ_FAILED)
+        if result.exit_code != 0 or result.truncated:
+            failed = HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+            # The command's own refusal, for a caller that recognises one (the
+            # upgrade-readiness watch's disabled-API read); never answered.
+            # A cut answer, or a command a drain ended, has its stderr cut short.
+            cut = result.truncated or result.exit_code == DRAINED_COMMAND_EXIT_CODE
+            failed.refusal = "" if cut else str(result.stderr or "")
+            raise failed
+        try:
+            return json.loads(result.stdout or "null")
+        except (ValueError, RecursionError) as exc:
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+
+    return read
+
+
+def _sa_role_watch_module() -> Any:
+    """sa_role_watch, beside this module in every image that runs the broker; imported on first use."""
+    import sa_role_watch
+
+    return sa_role_watch
+
+
+def sa_role_watch_management_project(agent: Any) -> str:
+    """The management project the PlatformAgent names (spec.harness.projectId); raises when it names none."""
+    harness = ((agent.get("spec") if isinstance(agent, dict) else None) or {}).get("harness") or {}
+    project = harness.get("projectId") if isinstance(harness, dict) else None
+    if not isinstance(project, str) or not SA_ROLE_WATCH_PROJECT_RE.fullmatch(project):
+        raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+    return project
+
+
+def sa_role_watch_policy_scope(ns: str, read: Callable[..., Any]) -> tuple[set[str], set[str]]:
+    """(the accounts, the projects) the watch checks for the management project, derived here.
+
+    sa_role_watch.management_watch on the broker's reader, for the management
+    project the PlatformAgent itself names: the management project and the
+    projects the scoped pool accounts are mapped to, never the fleet scope's.
+    A derivation that fails (nothing names an account, a value that is not an
+    email) is SaRoleWatchReadFailed. Each distinct read runs once per request:
+    the derivation asks for the PlatformAgent more than once.
+    """
+    watch = _sa_role_watch_module()
+    answered: dict[tuple[str, ...], Any] = {}
+
+    def once(argv: list[str], *args: Any, **kwargs: Any) -> Any:
+        key = tuple(argv)
+        if key not in answered:
+            answered[key] = read(argv, *args, **kwargs)
+        return copy.deepcopy(answered[key])
+
+    try:
+        management = sa_role_watch_management_project(watch.read_platform_agent(ns, once))
+        return watch.management_watch(ns, management, once)
+    except SaRoleWatchReadFailed:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the derivation's own refusals are one plain answer
+        raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+
+
+class SaRoleWatchProjectRefused(Exception):
+    """The policy route was asked for a project the derivation doesn't name."""
+
+
+def sa_role_watch_answer(route: str, project: str | None, ns: str, read: Callable[..., Any]) -> dict:
+    """The body of one sa-role-watch read (sa_role_watch_route's route and project) in namespace ``ns``."""
+    if route == SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE:
+        listed = read(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", ns, "-o", "json"])
+        return sa_role_watch_list_view(listed, SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS)
+    if route == SA_ROLE_WATCH_SERVICE_ACCOUNTS_ROUTE:
+        return {
+            "namespaces": {
+                where: sa_role_watch_list_view(
+                    read(["kubectl", "get", "serviceaccounts", "-n", where, "-o", "json"]),
+                    SA_ROLE_WATCH_SERVICE_ACCOUNT_FIELDS,
+                )
+                for where in (ns, ns + "-profiles")
+            }
+        }
+    if route == SA_ROLE_WATCH_IAM_POLICY_ROUTE and project:
+        emails, projects = sa_role_watch_policy_scope(ns, read)
+        if project not in projects:
+            raise SaRoleWatchProjectRefused(project)
+        policy = read(["gcloud", "projects", "get-iam-policy", project, "--format=json"])
+        return sa_role_watch_policy_view(policy, emails)
+    raise SaRoleWatchReadFailed(SA_ROLE_WATCH_READ_FAILED)
+
+# The upgrade-readiness watch's reads (#5622): the helpers profile runs
+# upgrade_readiness_watch.py as a script, on a report credential, which names
+# no target and so can't use /v1/exec. Two GETs: the projects the broker
+# derives for the watch, and one of those projects' version table, each run by
+# the broker itself with a fixed argv on its own credential. The table is
+# project-level control-plane metadata (`container clusters list` and the
+# release channels of each location it lists), never an in-cluster read, so a
+# cluster the scope excludes is still graded, as the Hermes job grades it.
+# Admitted only by report_upgrade_readiness_watch_permits
+# (_handle_upgrade_readiness_watch).
+UPGRADE_READINESS_WATCH_SCRIPT = "upgrade-readiness-watch"
+UPGRADE_READINESS_WATCH_PROFILE = "helpers"
+# The routes' switch: they answer only while this is "1". The chart sets it on
+# the broker where it renders the helpers script-paths admission policy, as it
+# sets SA_ROLE_WATCH_ROUTES_ENV (kube-agents.helpersScriptPinShips).
+UPGRADE_READINESS_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_UPGRADE_READINESS_WATCH_ROUTES"
+UPGRADE_READINESS_WATCH_ROUTES_ON = "1"
+UPGRADE_READINESS_WATCH_PREFIX = credential_proxy_client.UPGRADE_READINESS_WATCH_ROUTE_PREFIX
+UPGRADE_READINESS_WATCH_PROJECTS_ROUTE = credential_proxy_client.UPGRADE_READINESS_WATCH_PROJECTS_ROUTE
+UPGRADE_READINESS_WATCH_VERSIONS_ROUTE = credential_proxy_client.UPGRADE_READINESS_WATCH_VERSIONS_ROUTE
+# A project id, the only value the versions route's one query parameter takes:
+# a plain or domain-scoped id, never a number (the route resolves none; a
+# number the scope names is listed as not checked by the projects route).
+UPGRADE_READINESS_WATCH_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,62}:)?[a-z][a-z0-9-]{0,62}")
+_UPGRADE_READINESS_WATCH_PROJECT_QUERY_RE = re.compile(
+    re.escape(credential_proxy_client.UPGRADE_READINESS_WATCH_PROJECT_QUERY)
+    + "=("
+    + UPGRADE_READINESS_WATCH_PROJECT_RE.pattern
+    + ")"
+)
+# The audit vocabulary of a read of the upgrade-readiness watch, in the form of
+# SA_ROLE_WATCH_AUDIT_TOOL and SA_ROLE_WATCH_AUDIT_SUBCOMMANDS.
+UPGRADE_READINESS_WATCH_AUDIT_TOOL = "upgrade-readiness-watch"
+UPGRADE_READINESS_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
+    UPGRADE_READINESS_WATCH_PROJECTS_ROUTE: "projects",
+    UPGRADE_READINESS_WATCH_VERSIONS_ROUTE: "versions",
+})
+# A GKE location (a region, or a zone: the region and a suffix of letters and
+# digits, `-a` or an AI zone's `-ai1a`), as a listed cluster's must be to be
+# read. No second `-` after the suffix, so it can't spell a flag.
+UPGRADE_READINESS_WATCH_LOCATION_RE = re.compile(r"[a-z]+-[a-z]+[0-9]+(?:-[a-z][a-z0-9]*)?")
+# The resolved scope the scope publisher writes: a ConfigMap named for the
+# PlatformAgent, and its one key.
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX = "-resolved-scope"
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_KEY = "resolved-scope.json"
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_VERSION = 1
+UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK = "ok"
+UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED = "a project number: the route reads projects by id"
+UPGRADE_READINESS_WATCH_ID_NOT_CHECKED = "not a project id the route reads"
+# How much of a not-checked value the projects route echoes, and the characters
+# it keeps (any other is "?"): the value comes from scope.json or the resolved
+# scope, so it is bounded before it reaches a script's report.
+UPGRADE_READINESS_WATCH_ECHO_LENGTH = 64
+_UPGRADE_READINESS_WATCH_ECHO_DROP_RE = re.compile(r"[^A-Za-z0-9._:-]")
+# Why the projects route can't vouch for the scope's member projects
+# ("membersNotRead"): each names a whole gap, which a not-checked row can't.
+UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE = "the resolved scope is not a document the route reads, so no member project is listed"
+UPGRADE_READINESS_WATCH_MEMBERS_NOT_OK = "the resolved scope's state is not ok, so its member projects may be incomplete"
+UPGRADE_READINESS_WATCH_MEMBERS_ROW_WITHOUT_ID = "a resolved-scope row names no project id, so that member is not listed"
+UPGRADE_READINESS_WATCH_MEMBERS_STALE = "the resolved scope was built for another scope declaration, so its member projects may be out of date"
+UPGRADE_READINESS_WATCH_MEMBERS_MISSING = "no resolved scope, so the member projects of the scope's folders, organizations and other sources are not listed"
+# A listed location the versions route does not read: not a GKE zone or region.
+UPGRADE_READINESS_WATCH_LOCATION_NOT_READ = "a location the route does not read"
+UPGRADE_READINESS_WATCH_PROJECT_REFUSED = "the project is not one the broker derives for the watch"
+RULE_UPGRADE_READINESS_WATCH_ROUTE = "caller.upgrade-readiness-watch-route"
+RULE_UPGRADE_READINESS_WATCH_PROJECT = "upgrade-readiness-watch.project"
+# What the versions route keeps of each listed cluster, and of a location's
+# server config: what the watch's version table reads (SA_ROLE_WATCH_PLATFORM_AGENT_FIELDS' shape).
+UPGRADE_READINESS_WATCH_CLUSTER_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "name": True,
+    "location": True,
+    "status": True,
+    "currentMasterVersion": True,
+    "currentNodeVersion": True,
+    "releaseChannel": {"channel": True},
+    "autopilot": {"enabled": True},
+    "nodePools": [{"name": True, "version": True, "status": True}],
+})
+UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS: Mapping[str, Any] = types.MappingProxyType({
+    "defaultClusterVersion": True,
+    "validMasterVersions": [True],
+    "validNodeVersions": [True],
+    "channels": [{"channel": True, "defaultVersion": True, "validVersions": [True]}],
+})
+
+
+def upgrade_readiness_watch_route(path: str) -> tuple[str, str | None] | None:
+    """(the route, the project) of a raw request path, or None for any other path.
+
+    The projects route is matched whole, with no query; the versions route
+    only with ``?project=<id>`` and nothing else.
+    """
+    route, sep, query = path.partition("?")
+    if route == UPGRADE_READINESS_WATCH_PROJECTS_ROUTE:
+        return (route, None) if not sep else None
+    if route == UPGRADE_READINESS_WATCH_VERSIONS_ROUTE and sep:
+        match = _UPGRADE_READINESS_WATCH_PROJECT_QUERY_RE.fullmatch(query)
+        if match:
+            return route, match.group(1)
+    return None
+
+
+def upgrade_readiness_watch_routes_on() -> bool:
+    """Whether the upgrade-readiness watch's routes are switched on (UPGRADE_READINESS_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(UPGRADE_READINESS_WATCH_ROUTES_ENV, "") == UPGRADE_READINESS_WATCH_ROUTES_ON
+
+
+def report_upgrade_readiness_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make this upgrade-readiness watch read.
+
+    Its trigger must be of origin builtin and name the script
+    UPGRADE_READINESS_WATCH_SCRIPT, its profile must be
+    UPGRADE_READINESS_WATCH_PROFILE, and the request a GET of one of the two
+    routes, matched whole (upgrade_readiness_watch_route). None is permitted
+    while the routes' switch is not on.
+    """
+    if not upgrade_readiness_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    origin = getattr(trigger, "origin", "") if trigger is not None else ""
+    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != UPGRADE_READINESS_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != UPGRADE_READINESS_WATCH_PROFILE:
+        return False
+    return method == "GET" and upgrade_readiness_watch_route(path) is not None
+
+
+# The listing-none watch's read (#5622, the repo watcher's listing_none sweep
+# on the helpers profile, I-1030): the broker's kept listing of the install's
+# open proposals (vcs_broker.VcsBroker.proposal_listing), answered from memory
+# with no forge call and no command, and cut (listing_none_watch_view) to the
+# repositories the broker cannot list (state none or unknown), with why and
+# since when, and the bound: never a listed repository, a proposal row, a login or a
+# failure's detail. Admitted only by report_listing_none_watch_permits
+# (_handle_listing_none_watch).
+LISTING_NONE_WATCH_SCRIPT = "listing-none-watch"
+LISTING_NONE_WATCH_PROFILE = "helpers"
+# The route's switch: it answers only while this is "1". The chart sets it on
+# the broker where it renders the helpers script-paths admission policy, as it
+# sets SA_ROLE_WATCH_ROUTES_ENV (kube-agents.helpersScriptPinShips).
+LISTING_NONE_WATCH_ROUTES_ENV = "CREDENTIAL_PROXY_LISTING_NONE_WATCH_ROUTES"
+LISTING_NONE_WATCH_ROUTES_ON = "1"
+LISTING_NONE_WATCH_PREFIX = credential_proxy_client.LISTING_NONE_WATCH_ROUTE_PREFIX
+LISTING_NONE_WATCH_LISTING_ROUTE = credential_proxy_client.LISTING_NONE_WATCH_LISTING_ROUTE
+# The audit vocabulary of the listing-none watch's read, in the form of
+# SA_ROLE_WATCH_AUDIT_TOOL and SA_ROLE_WATCH_AUDIT_SUBCOMMANDS.
+LISTING_NONE_WATCH_AUDIT_TOOL = "listing-none-watch"
+LISTING_NONE_WATCH_AUDIT_SUBCOMMANDS: Mapping[str, str] = types.MappingProxyType({
+    LISTING_NONE_WATCH_LISTING_ROUTE: "listing",
+})
+# What the view keeps: the repositories the broker cannot list, and only
+# those (a listed repository is dropped whole); of each, its key, its state
+# (none, or unknown past the bound or before a first read), its forge path,
+# the broker's reason code and since when; of each counted-none entry, its
+# key, reason and since. The script reads a repository's absence as listed
+# again or no longer managed, and an unknown one as the count being unknown.
+LISTING_NONE_WATCH_STATES = frozenset({proposal_listing.STATE_NONE, proposal_listing.STATE_UNKNOWN})
+LISTING_NONE_WATCH_REPOSITORY_FIELDS = (
+    proposal_listing.REPOSITORY_FIELD,
+    proposal_listing.STATE_FIELD,
+    proposal_listing.PATH_FIELD,
+    proposal_listing.REASON_FIELD,
+    proposal_listing.SINCE_FIELD,
+)
+LISTING_NONE_WATCH_COUNTED_FIELDS = (
+    proposal_listing.REPOSITORY_FIELD,
+    proposal_listing.REASON_FIELD,
+    proposal_listing.SINCE_FIELD,
+)
+LISTING_NONE_WATCH_NO_LISTING = "this broker serves no proposal listing"
+LISTING_NONE_WATCH_READ_FAILED = "the proposal listing could not be read"
+RULE_LISTING_NONE_WATCH_ROUTE = "caller.listing-none-watch-route"
+
+
+def listing_none_watch_routes_on() -> bool:
+    """Whether the listing-none watch's route is switched on (LISTING_NONE_WATCH_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(LISTING_NONE_WATCH_ROUTES_ENV, "") == LISTING_NONE_WATCH_ROUTES_ON
+
+
+def report_listing_none_watch_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make the listing-none watch's read.
+
+    Its trigger must be of origin builtin and name the script
+    LISTING_NONE_WATCH_SCRIPT, its profile must be LISTING_NONE_WATCH_PROFILE,
+    and the request a GET of LISTING_NONE_WATCH_LISTING_ROUTE, matched whole:
+    no query, no trailing slash. None is permitted while the route's switch is
+    not on.
+    """
+    if not listing_none_watch_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    origin = getattr(trigger, "origin", "") if trigger is not None else ""
+    if origin != REPORT_TRIGGER_ORIGIN or getattr(trigger, "script", "") != LISTING_NONE_WATCH_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != LISTING_NONE_WATCH_PROFILE:
+        return False
+    return method == "GET" and path == LISTING_NONE_WATCH_LISTING_ROUTE
+
+
+def _listing_none_watch_cut(rows: Any, fields: tuple[str, ...], states: frozenset[str] | None = None) -> list[dict[str, Any]]:
+    # Each row kept to `fields`, string values only; anything else is dropped.
+    # With `states`, a row whose state is not one of them is dropped whole.
+    kept = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, Mapping):
+            continue
+        if states is not None and row.get(proposal_listing.STATE_FIELD) not in states:
+            continue
+        kept.append({field: row[field] for field in fields if isinstance(row.get(field), str)})
+    return kept
+
+
+def listing_none_watch_view(answer: Any) -> dict[str, Any]:
+    """The proposal listing's answer, cut to its none side.
+
+    The repositories the broker cannot list (state none or unknown), each
+    with its key, state, path, reason and since; each counted-none entry's
+    key, reason and since; the bound and whether it is crossed. A listed
+    repository is dropped whole, and a proposal row, the login rows were
+    compared with, a read time, an age, a failure count and a detail are
+    dropped whatever the repository's state.
+    """
+    answer = answer if isinstance(answer, Mapping) else {}
+    bound = answer.get(proposal_listing.NONE_BOUND_FIELD)
+    return {
+        proposal_listing.REPOSITORIES_FIELD: _listing_none_watch_cut(
+            answer.get(proposal_listing.REPOSITORIES_FIELD), LISTING_NONE_WATCH_REPOSITORY_FIELDS, LISTING_NONE_WATCH_STATES
+        ),
+        proposal_listing.COUNTED_NONE_FIELD: _listing_none_watch_cut(
+            answer.get(proposal_listing.COUNTED_NONE_FIELD), LISTING_NONE_WATCH_COUNTED_FIELDS
+        ),
+        proposal_listing.NONE_BOUND_FIELD: bound if isinstance(bound, int) and not isinstance(bound, bool) else 0,
+        proposal_listing.NONE_BOUND_EXCEEDED_FIELD: answer.get(proposal_listing.NONE_BOUND_EXCEEDED_FIELD) is True,
+    }
+
+
+def upgrade_readiness_watch_reader(run: Callable[[list[str], int], "ExecutionResult"], ns: str) -> Callable[..., Any]:
+    """A reader for the watch's reads, on the broker's own commands (helper_reader).
+
+    It answers the argvs those reads send and only those: the PlatformAgents
+    in ``ns``, the resolved-scope ConfigMap named for one in ``ns`` (none
+    there reads as None), one
+    project's cluster list, and one location's server config in one project.
+    """
+
+    def allowed(argv: list[str]) -> bool:
+        if argv[-2:] != ["-o", "json"] and argv[-1:] != ["--format=json"]:
+            return False
+        if argv[:3] == ["kubectl", "get", "platformagents.kubeagents.x-k8s.io"]:
+            return argv[3:] == ["-n", ns, "-o", "json"]
+        if argv[:3] == ["kubectl", "get", "configmap"]:
+            return (
+                argv[4:] == ["-n", ns, "--ignore-not-found", "-o", "json"]
+                and argv[3].endswith(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX)
+                and SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(argv[3]) is not None
+            )
+        if argv[:4] == ["gcloud", "container", "clusters", "list"]:
+            return (
+                len(argv) == 6
+                and argv[4].startswith("--project=")
+                and UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(argv[4].removeprefix("--project=")) is not None
+            )
+        if argv[:3] == ["gcloud", "container", "get-server-config"]:
+            return (
+                len(argv) == 6
+                and argv[3].startswith("--location=")
+                and UPGRADE_READINESS_WATCH_LOCATION_RE.fullmatch(argv[3].removeprefix("--location=")) is not None
+                and argv[4].startswith("--project=")
+                and UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(argv[4].removeprefix("--project=")) is not None
+            )
+        return False
+
+    return helper_reader(run, allowed)
+
+
+def upgrade_readiness_watch_projects(ns: str, read: Callable[..., Any], numbers: dict[str, str] | None = None) -> tuple[list[str], list[dict], str | None]:
+    """(the projects the watch reads, the ones it can't and why, why the members can't be vouched for), derived here.
+
+    The union, as the watch's own roster has it on an operator install: the
+    management project the PlatformAgent names (spec.harness.projectId), the
+    projects scope.json declares, and the member projects of the resolved
+    scope the scope publisher wrote. Declared and member projects that an
+    exclude.projects entry matches are left out; the management project never
+    is. A member the resolved document itself excludes is left out only while
+    the document is ok. A project given by number, or by a value that is not a
+    project id, is not read: it is listed as not checked, with
+    UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED or UPGRADE_READINESS_WATCH_ID_NOT_CHECKED,
+    its value bounded (UPGRADE_READINESS_WATCH_ECHO_LENGTH). A gap in the
+    members as a whole (a document the route can't read, one whose state is not
+    ok, one built for another scope declaration, a row with no id, or none
+    where the scope names more than projects) is the third value, and None
+    when there is none.
+    """
+    policy = scope_policy
+    agent = read_one_platform_agent(ns, read)
+    management = sa_role_watch_management_project(agent)
+    scope_file = os.getenv(policy.SCOPE_FILE_ENV, "")
+    declared: frozenset[str] = frozenset()
+    excludes: tuple[str, ...] = ()
+    if scope_file:
+        try:
+            declaration = policy.load_declaration(scope_file)
+        except (OSError, ValueError) as exc:
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+        declared, excludes = declaration.projects, declaration.exclude_projects
+    name = ((agent.get("metadata") or {}).get("name") or "") if isinstance(agent, dict) else ""
+    if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(name):
+        raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+    # No such ConfigMap (no scope publisher yet, or no scope) reads as no
+    # members: --ignore-not-found prints nothing, which reads as None.
+    configmap = read(["kubectl", "get", "configmap", name + UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_SUFFIX, "-n", ns, "--ignore-not-found", "-o", "json"])
+    members: set[str] = set()
+    members_gap: str | None = None
+    raw = ((configmap.get("data") or {}).get(UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_KEY) if isinstance(configmap, dict) else None) or ""
+    if not raw and scope_file and (declaration.folders or declaration.organizations or declaration.shared_vpc_hosts or declaration.metrics_scopes):
+        members_gap = UPGRADE_READINESS_WATCH_MEMBERS_MISSING
+    if raw:
+        try:
+            document = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED) from exc
+        rows = document.get("projects") if isinstance(document, dict) else None
+        if isinstance(document, dict) and document.get("v") == UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_VERSION and isinstance(rows, list):
+            resolved_out = set()
+            if document.get("state") == UPGRADE_READINESS_WATCH_RESOLVED_SCOPE_OK:
+                resolved_out = {str(p) for p in document.get("excludedProjects") or [] if isinstance(p, str)}
+            else:
+                members_gap = UPGRADE_READINESS_WATCH_MEMBERS_NOT_OK
+            # Built for another declaration, as the gateway's and the fleet
+            # scope's readers check it: its rows stand (as the watch keeps
+            # them), and the answer says they may be out of date.
+            if scope_file and document.get("memberHash") != declaration.member_hash:
+                members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_STALE
+            if numbers is not None:
+                numbers.update(upgrade_readiness_watch_numbers(document.get(UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY)))
+            for row in rows:
+                project = row.get("id") if isinstance(row, dict) else None
+                if not isinstance(project, str) or not project:
+                    members_gap = members_gap or UPGRADE_READINESS_WATCH_MEMBERS_ROW_WITHOUT_ID
+                elif project not in resolved_out:
+                    members.add(project)
+        else:
+            members_gap = UPGRADE_READINESS_WATCH_MEMBERS_UNREADABLE
+    wanted = {management} | {p for p in (declared | members) if not policy._excluded_by(p, excludes)}
+    if numbers is not None:
+        # Numbers serve member projects alone: the publisher resolves a member's
+        # number with the member, and writes no row for the management project or
+        # a declared one, so a number its map gives either is not one it vouches for.
+        for project in [p for p in numbers if p == management or p in declared or p not in members]:
+            del numbers[project]
+    projects, not_checked = [], []
+    for project in sorted(wanted):
+        if project.isascii() and project.isdigit():
+            not_checked.append({"project": project[:UPGRADE_READINESS_WATCH_ECHO_LENGTH], "reason": UPGRADE_READINESS_WATCH_NUMBER_NOT_CHECKED})
+        elif UPGRADE_READINESS_WATCH_PROJECT_RE.fullmatch(project):
+            projects.append(project)
+        else:
+            # Listed, never dropped: a script on this route must not show full
+            # coverage while a declared project goes ungraded.
+            echoed = _UPGRADE_READINESS_WATCH_ECHO_DROP_RE.sub("?", project[:UPGRADE_READINESS_WATCH_ECHO_LENGTH])
+            not_checked.append({"project": echoed, "reason": UPGRADE_READINESS_WATCH_ID_NOT_CHECKED})
+    return projects, not_checked, members_gap
+
+
+def read_one_platform_agent(ns: str, read: Callable[..., Any]) -> dict:
+    """The install's PlatformAgent in ``ns`` (one per cluster; the first listed)."""
+    listed = read(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", ns, "-o", "json"])
+    items = (listed.get("items") if isinstance(listed, dict) else None) or []
+    if not items or not isinstance(items[0], dict):
+        raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+    return items[0]
+
+
+class UpgradeReadinessWatchProjectRefused(Exception):
+    """The versions route was asked for a project the derivation doesn't name."""
+
+
+# A refusal that says the Kubernetes Engine API is off, and how it names its
+# project: fleet_upgrade_report.API_DISABLED_MARKERS and REFUSED_PROJECT_NUMBER_RE,
+# held equal by test_upgrade_readiness_watch_routes.
+UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS = ("SERVICE_DISABLED", "accessNotConfigured", "has not been used in project")
+UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE = re.compile(r"\bprojects?[ /](\d+)\b")
+UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN = r"\b(?i:projects?)[ /]['\"\[]?{project}(?![\w-])"
+# The resolved scope's map of project number to project id (scope_publisher.DOC_NUMBERS).
+# Its project rows carry no number.
+UPGRADE_READINESS_WATCH_DOC_NUMBERS_KEY = "numbers"
+
+
+def upgrade_readiness_watch_numbers(raw: Any) -> dict[str, str]:
+    """The resolved scope's numbers map (number -> project id), inverted to
+    project id -> number. A project the map gives more than one number is left
+    out, as is any entry that isn't a digit-only number to a non-empty id: a
+    refusal can match only the one number the scope holds for its project."""
+    seen: dict[str, set[str]] = {}
+    for number, project in (raw.items() if isinstance(raw, dict) else ()):
+        if isinstance(number, str) and number.isascii() and number.isdigit() and isinstance(project, str) and project:
+            seen.setdefault(project, set()).add(number)
+    return {project: next(iter(found)) for project, found in seen.items() if len(found) == 1}
+
+
+def upgrade_readiness_watch_api_disabled(project: str, refusal: str, number: str | None) -> bool:
+    """Whether ``refusal`` is ``project``'s own disabled-API refusal, as
+    fleet_upgrade_report.refusal_names_project decides it, with no read of its
+    own. One that names the project by id is; one that names projects by number
+    is only when its one number is ``number``, the resolved scope's for the
+    project. A number the broker doesn't hold stays unread: telling it from a
+    quota project's would need a describe the route doesn't run."""
+    if not refusal or not any(marker in refusal for marker in UPGRADE_READINESS_WATCH_API_DISABLED_MARKERS):
+        return False
+    named = set(UPGRADE_READINESS_WATCH_REFUSED_NUMBER_RE.findall(refusal))
+    if not named:
+        return re.search(UPGRADE_READINESS_WATCH_REFUSED_ID_PATTERN.format(project=re.escape(project)), refusal) is not None
+    return bool(number) and named == {number}
+
+
+def upgrade_readiness_watch_answer(route: str, project: str | None, ns: str, read: Callable[..., Any]) -> dict:
+    """The body of one upgrade-readiness watch read (upgrade_readiness_watch_route's route and project)."""
+    numbers: dict[str, str] = {}
+    projects, not_checked, members_gap = upgrade_readiness_watch_projects(ns, read, numbers)
+    if route == UPGRADE_READINESS_WATCH_PROJECTS_ROUTE:
+        return {"projects": projects, "notChecked": not_checked, "membersNotRead": members_gap}
+    if route == UPGRADE_READINESS_WATCH_VERSIONS_ROUTE and project:
+        if project not in projects:
+            raise UpgradeReadinessWatchProjectRefused(project)
+        try:
+            listed = read(["gcloud", "container", "clusters", "list", f"--project={project}", "--format=json"])
+        except HelperReadFailed as exc:
+            # A project whose own GKE API is off holds no cluster (#10654): the
+            # report script reads that refusal so on the sandbox path. Any other
+            # refusal, a timeout or a hang-up is the failure it was.
+            if type(exc) is HelperReadFailed and upgrade_readiness_watch_api_disabled(project, getattr(exc, "refusal", ""), numbers.get(project)):
+                return {"project": project, "clusters": [], "locations": {}, "apiDisabled": True}
+            raise
+        # A list that isn't one (no output, an object) is a failed read, never a
+        # project with no clusters: gcloud prints [] for that.
+        if not isinstance(listed, list):
+            raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+        clusters = [
+            sa_role_watch_cut(cluster, UPGRADE_READINESS_WATCH_CLUSTER_FIELDS)
+            for cluster in listed
+            if isinstance(cluster, dict)
+        ]
+        locations: dict[str, Any] = {}
+        for cluster in clusters:
+            location = cluster.get("location") if isinstance(cluster, dict) else None
+            if not isinstance(location, str) or location in locations:
+                continue
+            # One location's failure is that location's, as the report the
+            # watch runs has it: the other locations and every cluster stay.
+            if not UPGRADE_READINESS_WATCH_LOCATION_RE.fullmatch(location):
+                locations[location] = {"error": UPGRADE_READINESS_WATCH_LOCATION_NOT_READ}
+                continue
+            try:
+                config = read(["gcloud", "container", "get-server-config", f"--location={location}", f"--project={project}", "--format=json"])
+            except HelperReadAbandoned:
+                # The caller hung up: nobody reads the rest, so none is run.
+                raise
+            except HelperReadFailed as exc:
+                LOGGER.warning("an upgrade-readiness watch server-config read failed location=%s reason=%s", location, exc)
+                locations[location] = {"error": str(exc)}
+                continue
+            cut = sa_role_watch_cut(config, UPGRADE_READINESS_WATCH_SERVER_CONFIG_FIELDS)
+            # A config that is not an object, or keeps none of the fields, is a
+            # failed read: the answer has a version table or an error, nothing else.
+            locations[location] = cut if isinstance(cut, dict) and cut else {"error": SA_ROLE_WATCH_READ_FAILED}
+        return {"project": project, "clusters": clusters, "locations": locations}
+    raise HelperReadFailed(SA_ROLE_WATCH_READ_FAILED)
+# The weekday recap helper's read (#10605): the helpers profile runs
+# eod_report_generator.py as a script, on a report credential, which names no
+# target and so can't use /v1/exec, and the script can't open Session KV's
+# database file. This one GET is its read of the events ledger, relayed to the
+# findings listener (the findings relay, FindingsRelay), which forwards it to
+# Session KV's GET /v1/events with the events key. Only ``since``,
+# ``since_id`` and ``limit`` go on, each at most once and each in its own form
+# (EOD_REPORT_QUERY_FORMS); the query is built again here, as the listener
+# builds it. Session KV bounds ``since`` to its last 72 hours and leaves the
+# drift and stall rows out. Admitted only by report_eod_report_permits; every
+# other credential, and a caller with none, is refused on it
+# (_handle_eod_report).
+EOD_REPORT_SCRIPT = "eod-event-watcher-daily-report"
+EOD_REPORT_PROFILE = "helpers"
+# The route's switch: it answers only while this is "1". The chart sets it on
+# the broker beside the sa-role-watch switch, under the same guard
+# (kube-agents.helpersScriptPinShips): where the
+# kube-agents-helpers-script-paths admission policy pins the helpers profile
+# the route trusts.
+EOD_REPORT_ROUTES_ENV = "CREDENTIAL_PROXY_EOD_REPORT_ROUTES"
+EOD_REPORT_ROUTES_ON = "1"
+EOD_REPORT_PREFIX = credential_proxy_client.EOD_REPORT_ROUTE_PREFIX
+EOD_REPORT_EVENTS_ROUTE = credential_proxy_client.EOD_REPORT_EVENTS_ROUTE
+# The listener's path for the read (findings_listener.EVENTS_PREFIX).
+EOD_REPORT_LISTENER_ROUTE = "/v1/events"
+# Each query parameter the read takes, and the whole form of its value: the
+# ledger's `created_at` form for ``since`` (session_kv_server.
+# FEED_EVENTS_SINCE_FORMAT), a row id for ``since_id``, and a page size for
+# ``limit`` (Session KV clamps it to EVENTS_READ_MAX_LIMIT).
+EOD_REPORT_SINCE_QUERY = credential_proxy_client.EOD_REPORT_SINCE_QUERY
+EOD_REPORT_QUERY_FORMS: Mapping[str, re.Pattern[str]] = types.MappingProxyType({
+    EOD_REPORT_SINCE_QUERY: re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}"),
+    credential_proxy_client.EOD_REPORT_SINCE_ID_QUERY: re.compile(r"[0-9]{1,19}"),
+    credential_proxy_client.EOD_REPORT_LIMIT_QUERY: re.compile(r"[0-9]{1,4}"),
+})
+# The listener's cap on a query (findings_listener.QUERY_MAX_BYTES).
+EOD_REPORT_QUERY_MAX_BYTES = 2048
+RULE_EOD_REPORT_ROUTE = "caller.eod-report-route"
+EOD_REPORT_REFUSED_MESSAGE = "This read is the weekday recap helper script's, on a report credential of the helpers profile."
+# The audit vocabulary of the read: closed words, never caller text.
+EOD_REPORT_AUDIT_TOOL = "eod-report"
+EOD_REPORT_AUDIT_SUBCOMMAND = "events"
+EOD_REPORT_READ_LOG = "eod-report-read %s path=%s principal=%s status=%d outcome=%s"
+
+
+def eod_report_target(path: str) -> str | None:
+    """The listener path and query for a raw request path of the recap's read, or None.
+
+    The route is matched whole, with no trailing slash or extra segment. The
+    query must name ``since``, may name ``since_id`` and ``limit``, names no
+    other parameter and none twice, and each value is in its whole form
+    (EOD_REPORT_QUERY_FORMS); it is then built again in a fixed order.
+    """
+    route, sep, query = path.partition("?")
+    if route != EOD_REPORT_EVENTS_ROUTE or not sep:
+        return None
+    if len(query) > EOD_REPORT_QUERY_MAX_BYTES or not query.isascii():
+        return None
+    try:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    values = dict(pairs)
+    if len(values) != len(pairs) or EOD_REPORT_SINCE_QUERY not in values:
+        return None
+    for name, value in pairs:
+        form = EOD_REPORT_QUERY_FORMS.get(name)
+        if form is None or not form.fullmatch(value):
+            return None
+    rebuilt = urllib.parse.urlencode([(name, values[name]) for name in EOD_REPORT_QUERY_FORMS if name in values])
+    return EOD_REPORT_LISTENER_ROUTE + "?" + rebuilt
+
+
+def eod_report_routes_on() -> bool:
+    """Whether the recap's read is switched on (EOD_REPORT_ROUTES_ENV is exactly "1")."""
+    return os.environ.get(EOD_REPORT_ROUTES_ENV, "") == EOD_REPORT_ROUTES_ON
+
+
+def report_eod_report_permits(task: Any, method: str, path: str) -> bool:
+    """Whether a report credential may make the recap's events read.
+
+    Its trigger must be of origin builtin and name the script
+    EOD_REPORT_SCRIPT (the script claim), its profile must be
+    EOD_REPORT_PROFILE, and the request a GET of the route with a query
+    eod_report_target takes. None is permitted while the route's switch
+    (EOD_REPORT_ROUTES_ENV) is not on.
+    """
+    if not eod_report_routes_on():
+        return False
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", "") != REPORT_TRIGGER_ORIGIN:
+        return False
+    if getattr(trigger, "script", "") != EOD_REPORT_SCRIPT:
+        return False
+    if (getattr(task, "profile", None) or "") != EOD_REPORT_PROFILE:
+        return False
+    return method == "GET" and eod_report_target(path) is not None
+
+
 # Each refusal's rule, one per condition, so a 403 says which one failed.
 RULE_REPORT_ROLE = "audit-report.role"
 RULE_REPORT_NO_TASK = "audit-report.no-task-credential"
@@ -5118,6 +6441,7 @@ RULE_REPORT_RUN_START_TASK = "audit-report.run-start-task"
 # A state or report record (#5619) that is not the caller's to write: a profile
 # task's own run's alone, the shell's the seed's alone (report_run_record_permitted).
 RULE_REPORT_RUN_RECORD = "audit-report.run-record"
+RULE_REPORT_SEED_STREAM = "audit-report.seed-stream"
 # A PUT of a declared-intent record (#7950) by a role that runs no scheduled
 # run, or naming another run than the caller's own.
 RULE_REPORT_DECLARED_ROLE = "audit-report.declared-role"
@@ -5471,14 +6795,18 @@ RULE_FINDINGS_TASK_TARGET = "findings.task-target"
 RULE_FINDINGS_TRIGGER_ORIGIN = "findings.trigger-origin"
 # No stream, or a name that is not ``schedule/<stream>``.
 RULE_FINDINGS_TRIGGER_STREAM = "findings.trigger-stream"
-# A profile that the read allowlist does not name.
+# A pair of a profile and a stream that the read allowlist does not name.
 RULE_FINDINGS_PROFILE = "findings.profile"
-# The read allowlist: the AgentProfiles whose built-in scheduled runs read the
-# findings queue, comma-separated. A setting of the install: in the design the
-# operator renders it and reserves the name; the operator's part is a separate
-# change. Unset or empty: no profile task reads findings.
-FINDINGS_READ_PROFILES_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PROFILES"
-# The longest DNS-1123 label, which a profile name is.
+# The read allowlist: the pairs of an AgentProfile and the stream of a built-in
+# schedule whose runs read the findings queue. Entries of the form
+# ``<profile>:<stream>``, comma-separated. A setting of the install: in the
+# design the operator renders it and reserves the name; the operator's part is
+# a separate change. Unset or empty: no profile task reads findings.
+FINDINGS_READ_PAIRS_ENV = "CREDENTIAL_PROXY_FINDINGS_READ_PAIRS"
+# Between the profile and the stream of an entry. Neither part holds it.
+FINDINGS_READ_PAIR_SEPARATOR = ":"
+# The longest DNS-1123 label, which a profile name is. A stream is a schedule
+# name, with the limit UNATTENDED_WRITE_SCHEDULE_NAME_MAX.
 FINDINGS_PROFILE_NAME_MAX = 63
 
 
@@ -5500,7 +6828,7 @@ def findings_read_audit_subcommand(method: str, path: str) -> str:
     return LABEL_OTHER
 
 
-def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> str | None:
+def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[tuple[str, str]]) -> str | None:
     """The rule a findings read breaks, or None for the full read.
 
     The full read, and no smaller read, when each of these holds:
@@ -5510,11 +6838,13 @@ def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> 
       credential, None for a caller with no task);
     - the trigger has the origin builtin, a stream, and the name
       ``schedule/<stream>``;
-    - the profile of the task is in ``allowlist`` (FINDINGS_READ_PROFILES_ENV).
+    - the pair of the profile of the task and that stream is in ``allowlist``
+      (FINDINGS_READ_PAIRS_ENV).
 
     A task with a target has no full read. An event trigger with a report
-    credential gets no read. A claim that cannot be read is refused, never
-    defaulted. No I/O.
+    credential gets no read. A profile of the allowlist on another stream gets
+    no read, and nor does another profile on a stream of the allowlist. A
+    claim that cannot be read is refused, never defaulted. No I/O.
     """
     if role != CALLER_ROLE_PROFILE:
         return RULE_FINDINGS_ROLE
@@ -5533,7 +6863,8 @@ def findings_read_permitted(role: Any, task: Any, allowlist: frozenset[str]) -> 
         or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
     ):
         return RULE_FINDINGS_TRIGGER_STREAM
-    if not _report_profile_permitted(getattr(task, "profile", None), allowlist):
+    profile = getattr(task, "profile", None)
+    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:
         return RULE_FINDINGS_PROFILE
     return None
 
@@ -5564,6 +6895,278 @@ def findings_read_target(path: str) -> str | None:
     if len(query) > FINDINGS_QUERY_MAX_BYTES:
         return None
     return part + "?" + query
+
+
+# -- Who may write the findings queue -----------------------------------------
+#
+# docs/designs/platform-as-profile-state-homes.md, "Who may write", "What holds
+# a shadow run" and the row "The table of streams"; questions 3 and 5. Two of
+# the queue's six write verbs, the surfaced mark and the snooze expiry, relayed
+# to the findings listener for a built-in run whose stream has a row in the
+# table of streams that names the verb. They are a list of their own with a
+# permit function of their own, at the gate of a report credential
+# (_admit_task), beside the read list. The other four verbs (the register, the
+# update, a verification and a publisher's record) are on no list: the gate
+# refuses a report credential on them.
+
+FINDINGS_EXPIRE_SNOOZES_ROUTE = f"{FINDINGS_PREFIX}/expire-snoozes"
+FINDINGS_SURFACED_SEGMENT = "surfaced"
+# The verbs, by the names a row of the table of streams gives them, in the
+# order of FINDINGS_WRITE_ROUTES.
+FINDINGS_WRITE_VERB_SURFACED = "surfaced"
+FINDINGS_WRITE_VERB_EXPIRE_SNOOZES = "expire-snoozes"
+FINDINGS_WRITE_VERBS = (FINDINGS_WRITE_VERB_SURFACED, FINDINGS_WRITE_VERB_EXPIRE_SNOOZES)
+# A finding id, in the listener's segment form (findings_listener.SEGMENT_RE),
+# as a publisher name is: no "%", no "/", no capital.
+_FINDINGS_ID = _FINDINGS_PUBLISHER
+# Every (method, path) of a findings write, and nothing else. Matched whole
+# against the path part of a request: no trailing slash, no extra segment.
+FINDINGS_WRITE_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(f"{re.escape(FINDINGS_PREFIX)}/{_FINDINGS_ID}/{FINDINGS_SURFACED_SEGMENT}")),
+    ("POST", re.compile(re.escape(FINDINGS_EXPIRE_SNOOZES_ROUTE))),
+)
+# The fields of a surfaced mark that the broker passes on: those that
+# findings_nudge.py sends. The broker builds the body again from them, and a
+# mark with any other field is refused.
+FINDINGS_SURFACED_FIELDS = ("publisher", "added_class", "run")
+FINDINGS_SURFACED_PUBLISHER_FIELD = "publisher"
+# A write's body is at most this long. The nudge's bodies are a few dozen bytes.
+FINDINGS_WRITE_BODY_MAX_BYTES = 4096
+
+# Each condition of a write has a rule of its own for the case that it does
+# not hold, so a refusal says which one.
+RULE_FINDINGS_WRITE_ROUTE = "findings.write.route"
+RULE_FINDINGS_WRITE_ROLE = "findings.write.role"
+RULE_FINDINGS_WRITE_NO_TASK = "findings.write.no-task-credential"
+# A task with a target, or one that holds no report credential.
+RULE_FINDINGS_WRITE_TASK_TARGET = "findings.write.task-target"
+RULE_FINDINGS_WRITE_TRIGGER_ORIGIN = "findings.write.trigger-origin"
+# No stream, or a name that is not ``schedule/<stream>``.
+RULE_FINDINGS_WRITE_TRIGGER_STREAM = "findings.write.trigger-stream"
+# The suffix rule (findings_queue_write_canary_refusal), whatever the table says.
+RULE_FINDINGS_WRITE_CANARY = "findings.write.canary"
+# The pair of the profile and the stream is not on the read allowlist
+# (FINDINGS_READ_PAIRS_ENV).
+RULE_FINDINGS_WRITE_PAIR = "findings.write.pair"
+# The table of streams has no row for the stream, or the broker could not read it.
+RULE_FINDINGS_WRITE_NO_ROW = "findings.write.no-row"
+RULE_FINDINGS_WRITE_VERB = "findings.write.verb"
+# A surfaced mark for a row that names a source. The design holds a verb that
+# names a finding id to the row's source, by Session KV's ``source`` query
+# parameter, and the broker forwards none: so such a row gets no surfaced mark
+# until the broker does. Fails closed.
+RULE_FINDINGS_WRITE_SOURCE = "findings.write.source"
+# A surfaced mark that does not name the row's publisher.
+RULE_FINDINGS_WRITE_PUBLISHER = "findings.write.publisher"
+RULE_FINDINGS_WRITE_BODY = "findings.write.body"
+RULE_FINDINGS_WRITE_QUERY = "findings.write.query"
+
+# The table of streams: a versioned JSON object,
+# ``{"version":1,"rows":{"<stream>":{"verbs":[...],"publisher":"...","source":"...","checkFamily":"..."}}}``.
+# The operator renders it from its built-in schedule rows alone and reserves
+# the name. Unset, empty, of an unknown version, with an unknown key or column,
+# or in any other form: no table, and no queue write.
+FINDINGS_WRITE_STREAMS_ENV = "CREDENTIAL_PROXY_FINDINGS_WRITE_STREAMS"
+FINDINGS_WRITE_STREAMS_VERSION = 1
+FINDINGS_WRITE_STREAMS_KEYS = frozenset({"version", "rows"})
+FINDINGS_WRITE_STREAMS_COLUMNS = frozenset({"verbs", "publisher", "source", "checkFamily"})
+
+
+@dataclass(frozen=True)
+class FindingsWriteRow:
+    """One row of the table of streams: the queue verbs of a stream, and the publisher it acts as."""
+
+    verbs: frozenset[str]
+    publisher: str
+    source: str
+    check_family: str
+
+
+class _DuplicateKey(ValueError):
+    """A JSON object that names one key two times."""
+
+
+def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise _DuplicateKey("a key two times")
+    return dict(pairs)
+
+
+def _strict_json(raw: bytes | str) -> Any:
+    """``raw`` parsed as JSON, refusing a key named two times in one object; ValueError for anything else."""
+    try:
+        return json.loads(raw, object_pairs_hook=_object_without_duplicates)
+    except RecursionError:
+        raise ValueError("nested too deep") from None
+
+
+def findings_write_streams_from_env() -> Mapping[str, FindingsWriteRow] | None:
+    """FINDINGS_WRITE_STREAMS_ENV's rows by stream, or None for no table.
+
+    None for the setting unset or empty, and, with a warning that names the
+    setting and not its value, for a setting of any form other than version 1
+    with exactly the two keys and the four columns of each row. A row that
+    cannot be read takes the whole table with it: an unknown column means no
+    queue write at all.
+    """
+    raw = os.environ.get(FINDINGS_WRITE_STREAMS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        document = _strict_json(raw)
+    except ValueError:
+        document = None
+    rows: dict[str, FindingsWriteRow] = {}
+    readable = (
+        isinstance(document, dict)
+        and set(document) == FINDINGS_WRITE_STREAMS_KEYS
+        and type(document["version"]) is int
+        and document["version"] == FINDINGS_WRITE_STREAMS_VERSION
+        and isinstance(document["rows"], dict)
+    )
+    if readable:
+        for stream, row in document["rows"].items():
+            if (
+                not re.fullmatch(_REPORT_AUDIT_ID, stream)
+                or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+                or not isinstance(row, dict)
+                or set(row) != FINDINGS_WRITE_STREAMS_COLUMNS
+                or not isinstance(row["verbs"], list)
+                or not all(isinstance(verb, str) for verb in row["verbs"])
+                or not all(isinstance(row[column], str) for column in ("publisher", "source", "checkFamily"))
+            ):
+                readable = False
+                break
+            rows[stream] = FindingsWriteRow(
+                verbs=frozenset(row["verbs"]), publisher=row["publisher"], source=row["source"],
+                check_family=row["checkFamily"],
+            )
+    if not readable:
+        LOGGER.warning(
+            "ignoring a table of streams that is not version %d of its form env=%s",
+            FINDINGS_WRITE_STREAMS_VERSION, FINDINGS_WRITE_STREAMS_ENV,
+        )
+        return None
+    return types.MappingProxyType(rows)
+
+
+def findings_write_permits(method: str, path: str) -> bool:
+    """Whether this request is one of FINDINGS_WRITE_ROUTES. The path part is matched whole; the query is not read."""
+    return findings_write_verb(method, path) is not None
+
+
+def findings_write_verb(method: str, path: str) -> str | None:
+    """The verb of FINDINGS_WRITE_VERBS whose route this request is, or None. The path part is matched whole."""
+    part = path.split("?", 1)[0]
+    for (allowed, pattern), verb in zip(FINDINGS_WRITE_ROUTES, FINDINGS_WRITE_VERBS):
+        if method == allowed and pattern.fullmatch(part):
+            return verb
+    return None
+
+
+def findings_write_permitted(
+    role: Any,
+    task: Any,
+    allowlist: frozenset[tuple[str, str]],
+    streams: Mapping[str, FindingsWriteRow] | None,
+    verb: str,
+) -> str | None:
+    """The rule a findings write by ``verb`` breaks, or None.
+
+    "Who may write", in order:
+
+    - the caller has the profile role;
+    - its task holds a report credential (``task`` is the claims of the
+      credential, None for a caller with no task), which names no target;
+    - the trigger has the origin builtin, a stream, and the name
+      ``schedule/<stream>``;
+    - the stream is no canary's (findings_queue_write_canary_refusal), asked
+      ahead of the allowlist and the table, whatever they say;
+    - the pair of the profile and the stream is in ``allowlist``
+      (FINDINGS_READ_PAIRS_ENV);
+    - ``streams`` (findings_write_streams_from_env; None is no table) has a
+      row for the stream, and the row names ``verb``, one of
+      FINDINGS_WRITE_VERBS;
+    - for the surfaced mark, the row names no source: the broker cannot hold
+      a mark to a source, so a row with one gets no mark.
+
+    The publisher, the body and the query are the handler's, after this. A
+    claim that cannot be read is refused, never defaulted. No I/O.
+    """
+    if role != CALLER_ROLE_PROFILE:
+        return RULE_FINDINGS_WRITE_ROLE
+    if task is None:
+        return RULE_FINDINGS_WRITE_NO_TASK
+    # Claims with no ``target`` field are not claims with no target.
+    if getattr(task, "report_only", False) is not True or getattr(task, "target", True) is not None:
+        return RULE_FINDINGS_WRITE_TASK_TARGET
+    trigger = getattr(task, "trigger", None)
+    if trigger is None or getattr(trigger, "origin", None) != REPORT_TRIGGER_ORIGIN:
+        return RULE_FINDINGS_WRITE_TRIGGER_ORIGIN
+    stream = getattr(trigger, "stream", None)
+    if (
+        not isinstance(stream, str)
+        or not stream
+        or getattr(trigger, "name", None) != f"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}"
+    ):
+        return RULE_FINDINGS_WRITE_TRIGGER_STREAM
+    if findings_queue_write_canary_refusal(trigger) is not None:
+        return RULE_FINDINGS_WRITE_CANARY
+    profile = getattr(task, "profile", None)
+    if not isinstance(profile, str) or not profile or (profile, stream) not in allowlist:
+        return RULE_FINDINGS_WRITE_PAIR
+    row = streams.get(stream) if streams is not None else None
+    if row is None:
+        return RULE_FINDINGS_WRITE_NO_ROW
+    if verb not in FINDINGS_WRITE_VERBS or verb not in row.verbs:
+        return RULE_FINDINGS_WRITE_VERB
+    if verb == FINDINGS_WRITE_VERB_SURFACED and row.source:
+        return RULE_FINDINGS_WRITE_SOURCE
+    return None
+
+
+def findings_write_body(verb: str, raw: bytes, row: FindingsWriteRow) -> tuple[bytes | None, str | None]:
+    """The body to forward for a write by ``verb`` whose caller sent ``raw``, and the rule it breaks.
+
+    Returns (body, None) for a body that passes, where body None is no body,
+    and (None, rule) for one that does not. The snooze expiry takes an empty
+    body or the empty object and forwards none. A surfaced mark is a JSON
+    object of FINDINGS_SURFACED_FIELDS alone, each text, with no key two
+    times; its publisher must be the row's. The broker builds the forwarded
+    mark again from those fields. The size cap is the handler's, ahead of this.
+    """
+    if verb == FINDINGS_WRITE_VERB_EXPIRE_SNOOZES:
+        if not raw:
+            return None, None
+        try:
+            parsed = _strict_json(raw)
+        except ValueError:
+            return None, RULE_FINDINGS_WRITE_BODY
+        if parsed != {} or not isinstance(parsed, dict):
+            return None, RULE_FINDINGS_WRITE_BODY
+        return None, None
+    try:
+        parsed = _strict_json(raw)
+    except ValueError:
+        return None, RULE_FINDINGS_WRITE_BODY
+    if not isinstance(parsed, dict) or not set(parsed) <= set(FINDINGS_SURFACED_FIELDS):
+        return None, RULE_FINDINGS_WRITE_BODY
+    if any(not isinstance(parsed[name], str) for name in parsed if name != FINDINGS_SURFACED_PUBLISHER_FIELD):
+        return None, RULE_FINDINGS_WRITE_BODY
+    # A JSON escape can spell a lone surrogate, which has no UTF-8 form: the
+    # mark could not be built again, so it is a body of no form.
+    try:
+        for value in parsed.values():
+            if isinstance(value, str):
+                value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, RULE_FINDINGS_WRITE_BODY
+    publisher = parsed.get(FINDINGS_SURFACED_PUBLISHER_FIELD)
+    if not isinstance(publisher, str) or not publisher or publisher != row.publisher:
+        return None, RULE_FINDINGS_WRITE_PUBLISHER
+    mark = {name: parsed[name] for name in FINDINGS_SURFACED_FIELDS if name in parsed}
+    return json.dumps(mark, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), None
 
 
 def report_write_permitted(
@@ -5647,7 +7250,7 @@ def report_run_start_permitted(role: Any, task: Any, run_name: Any) -> str | Non
     return None
 
 
-def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any) -> str | None:
+def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any, audit_id: Any) -> str | None:
     """The rule a permitted write of a state or report record (#5619) still breaks, or None.
 
     Asked after report_write_permitted, for a PUT whose route is
@@ -5657,14 +7260,19 @@ def report_run_record_permitted(role: Any, task: Any, route: Any, run_name: Any)
     ``run_name`` (the path's last segment) must be `<prefix><task id>`, the
     task id the verified task credential's `task` claim. The shell writes only
     the one-time seed's, `<prefix>seed` (REPORT_SEED_RUN): it runs no
-    scheduled run, so no run's record is its to write. Every other role was
-    refused by report_write_permitted already, and is refused here too.
+    scheduled run, so no run's record is its to write. And only on the one
+    stream that is seeded, REPORT_SEED_STREAM, compared exactly: any other
+    `audit_id` (the path's audit segment) is refused with
+    RULE_REPORT_SEED_STREAM. Every other role was refused by
+    report_write_permitted already, and is refused here too.
     """
     prefix = REPORT_RUN_RECORD_PREFIXES.get(route)
     if prefix is None:
         return RULE_REPORT_RUN_RECORD
     if role == CALLER_ROLE_SHELL:
-        return None if run_name == f"{prefix}{REPORT_SEED_RUN}" else RULE_REPORT_RUN_RECORD
+        if run_name != f"{prefix}{REPORT_SEED_RUN}":
+            return RULE_REPORT_RUN_RECORD
+        return None if audit_id == REPORT_SEED_STREAM else RULE_REPORT_SEED_STREAM
     task_id = getattr(task, "task", None) if role == CALLER_ROLE_PROFILE else None
     # A task id is `task-<hex>` (the gateway mints it), so none is the seed's;
     # refused by name anyway, so the seed stays the shell's alone.
@@ -6019,20 +7627,33 @@ def report_store_from_env(role: str) -> ReportStoreRelay | None:
     return relay
 
 
-def findings_read_profiles_from_env() -> frozenset[str]:
-    """FINDINGS_READ_PROFILES_ENV's profiles, parsed as the report list is: a name that is not a DNS-1123 label is dropped."""
-    names = set()
-    for raw in os.environ.get(FINDINGS_READ_PROFILES_ENV, "").split(","):
-        name = raw.strip()
-        if not name:
+def findings_read_pairs_from_env() -> frozenset[tuple[str, str]]:
+    """FINDINGS_READ_PAIRS_ENV's pairs of a profile and a stream.
+
+    An entry is ``<profile>:<stream>``, each part a DNS-1123 label. An entry
+    of another form is dropped: a plain profile name is one, so it names no
+    pair.
+    """
+    pairs = set()
+    for raw in os.environ.get(FINDINGS_READ_PAIRS_ENV, "").split(","):
+        entry = raw.strip()
+        if not entry:
             continue
-        if not re.fullmatch(_REPORT_AUDIT_ID, name) or len(name) > FINDINGS_PROFILE_NAME_MAX:
+        # With no separator the stream is empty; with a second one it is in the stream. Neither is a label.
+        profile, _, stream = entry.partition(FINDINGS_READ_PAIR_SEPARATOR)
+        if (
+            not re.fullmatch(_REPORT_AUDIT_ID, profile)
+            or len(profile) > FINDINGS_PROFILE_NAME_MAX
+            or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+            or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        ):
             LOGGER.warning(
-                "ignoring a findings read profile that is not a DNS-1123 label env=%s", FINDINGS_READ_PROFILES_ENV
+                "ignoring a findings read entry that is not <profile>:<stream> of DNS-1123 labels env=%s",
+                FINDINGS_READ_PAIRS_ENV,
             )
             continue
-        names.add(name)
-    return frozenset(names)
+        pairs.add((profile, stream))
+    return frozenset(pairs)
 
 
 # -- The findings relay --------------------------------------------------------
@@ -6082,6 +7703,7 @@ FINDINGS_RELAY_STATUS_END = 600
 # What the broker answers for a findings read that is not relayed, or whose
 # relay failed. Nothing of the listener's answer is in them.
 FINDINGS_READ_REFUSED_MESSAGE = "This caller may not read the findings queue."
+FINDINGS_WRITE_REFUSED_MESSAGE = "This caller may not make this write to the findings queue."
 FINDINGS_QUERY_REFUSED_CODE = "FINDINGS_QUERY_REFUSED"
 FINDINGS_QUERY_REFUSED_MESSAGE = "a query parameter that this findings route does not take, or one twice"
 FINDINGS_LISTENER_UNCONFIGURED_CODE = "FINDINGS_LISTENER_UNCONFIGURED"
@@ -6093,6 +7715,7 @@ FINDINGS_LISTENER_FAILED_MESSAGE = "the findings listener failed"
 # The lines of a findings read: the outcome on the route's line, and the count
 # of redacted shapes. Never the token or a body.
 FINDINGS_READ_LOG = "findings-read %s path=%s principal=%s status=%d outcome=%s"
+FINDINGS_WRITE_LOG = "findings-write %s path=%s principal=%s status=%d outcome=%s"
 FINDINGS_READ_REDACTED_LOG = "findings read redacted shapes=%d"
 FINDINGS_READ_UNREADABLE_LOG = "findings answer unreadable type=%s"
 FINDINGS_RELAY_NOT_CONFIGURED_LOG = "the findings relay is not configured: %s"
@@ -6107,8 +7730,13 @@ FINDINGS_OUTCOME_TIMED_OUT = "listener-timed-out"
 FINDINGS_OUTCOME_FAILED = "listener-failed"
 FINDINGS_OUTCOME_UNREADABLE = "unreadable"
 FINDINGS_OUTCOME_RELAYED = "relayed"
-# The one request of the relay: its method, and the two headers that it sends.
+# The request of a read: its method, and the two headers that it sends.
 FINDINGS_RELAY_METHOD = "GET"
+# The request of a write (FINDINGS_WRITE_ROUTES): its method, and the type of
+# the body that the broker built, when it sends one.
+FINDINGS_RELAY_WRITE_METHOD = "POST"
+FINDINGS_RELAY_CONTENT_TYPE_HEADER = "Content-Type"
+FINDINGS_RELAY_CONTENT_TYPE = "application/json"
 FINDINGS_RELAY_AUTHORIZATION_HEADER = "Authorization"
 FINDINGS_RELAY_AUTHORIZATION_VALUE = "Bearer {token}"
 FINDINGS_RELAY_ACCEPT_HEADER = "Accept"
@@ -6212,7 +7840,27 @@ class FindingsRelay:
         """Send one GET on and return the listener's (status, body).
 
         The headers are built here, so nothing of the caller's request reaches
-        the listener but ``target`` (findings_read_target).
+        the listener but ``target`` (findings_read_target). The errors are
+        those of ``_exchange``.
+        """
+        return self._exchange(FINDINGS_RELAY_METHOD, target, None)
+
+    def write(self, target: str, body: bytes | None) -> int:
+        """Send one POST of a findings write and return the listener's status alone.
+
+        ``target`` is one of FINDINGS_WRITE_ROUTES, whole and with no query;
+        any other is a ValueError, and nothing is sent. ``body`` is the body
+        the broker built (findings_write_body), None for none. The token, the
+        address and the errors are those of a read; the listener's answer is
+        read to its end, within the read's cap, and dropped.
+        """
+        if "?" in target or not findings_write_permits(FINDINGS_RELAY_WRITE_METHOD, target):
+            raise ValueError("the relay writes on the two findings write routes alone")
+        status, _ = self._exchange(FINDINGS_RELAY_WRITE_METHOD, target, body)
+        return status
+
+    def _exchange(self, method: str, target: str, body: bytes | None) -> tuple[int, bytes]:
+        """Send one request of ``method`` on ``target`` with ``body`` and return the listener's (status, body).
 
         Raises FindingsRelayNotConfigured when the token is not one to send;
         FindingsRelayTimeout when a read times out or the whole exchange
@@ -6226,6 +7874,8 @@ class FindingsRelay:
             FINDINGS_RELAY_AUTHORIZATION_HEADER: FINDINGS_RELAY_AUTHORIZATION_VALUE.format(token=token),
             FINDINGS_RELAY_ACCEPT_HEADER: API_RELAY_ACCEPT,
         }
+        if body is not None:
+            headers[FINDINGS_RELAY_CONTENT_TYPE_HEADER] = FINDINGS_RELAY_CONTENT_TYPE
         connection = http.client.HTTPConnection(self.host, self.port, timeout=min(self.timeout, self.deadline))
         expired = threading.Event()
         # The socket of the request. For an answer that ends with the
@@ -6247,7 +7897,7 @@ class FindingsRelay:
         timer.start()
         payload = bytearray()
         try:
-            connection.request(FINDINGS_RELAY_METHOD, target, headers=headers)
+            connection.request(method, target, body=body, headers=headers)
             if connection.sock is not None:
                 sent_on.append(connection.sock)
             response = connection.getresponse()
@@ -6400,6 +8050,12 @@ ROLE_MANAGED = vcs_broker.ROLE_MANAGED
 ROLE_CONTEXT = vcs_broker.ROLE_CONTEXT
 ROLE_PROJECT = vcs_broker.ROLE_PROJECT
 ROLE_UNREGISTERED = vcs_broker.ROLE_UNREGISTERED
+# The repository roles that `_dispatch_vcs_post` admits a role-selected
+# `snapshot` for: each role but project. The project gate answers for a
+# project repository, and `project_read_refusal` admits no caller of a
+# role-selected `snapshot` for one. Where the dispatch hands the verb this
+# set, the verb holds its own role read to it (`VcsBroker.snapshot`).
+ROLE_SELECTED_SNAPSHOT_ROLES = frozenset({ROLE_MANAGED, ROLE_CONTEXT, ROLE_UNREGISTERED})
 
 _managed_repository_cache: tuple[float, frozenset[str]] | None = None
 _managed_repository_lock = threading.Lock()
@@ -6612,6 +8268,45 @@ def sweep_repositories() -> frozenset[str]:
     return managed_repositories() - project_repositories()
 
 
+_pace_repository_cache: tuple[float, dict[tuple[str, str], int]] | None = None
+
+
+def forge_pace_repositories(registry: Any) -> dict[tuple[str, str], int]:
+    """The repositories the walking jobs visit, counted by the (host, scope) the budget keeps their quota under.
+
+    The scope is the repository's owner on GitHub, whose quota is per owner,
+    and empty elsewhere, where the count is the whole host's.
+
+    `sweep_repositories()`, each resolved as the readings sweep resolves a
+    key; one that does not resolve is not counted. For the pace warnings'
+    "needed" figure alone, and cached as the list is: the budget asks only
+    while a forge that reports no quota is paced. Raises when the list cannot
+    be read, which the budget reports as a count it does not have.
+    """
+    global _pace_repository_cache
+    now = time.monotonic()
+    with _managed_repository_lock:
+        cached = _pace_repository_cache
+        if cached is not None and cached[0] > now:
+            return dict(cached[1])
+    counts: dict[tuple[str, str], int] = {}
+    for key in sweep_repositories():
+        provider, separator, locator = key.partition(vcs_readings.MANAGED_KEY_SEPARATOR)
+        if not separator:
+            provider, locator = "", key
+        try:
+            forge, path = registry.resolve(locator)
+        except providers.WorkspaceError:
+            continue
+        if provider and forge.name != provider:
+            continue
+        quota = forge_budget.quota_key(forge, path)
+        counts[(quota.host, quota.scope)] = counts.get((quota.host, quota.scope), 0) + 1
+    with _managed_repository_lock:
+        _pace_repository_cache = (now + MANAGED_REPOSITORY_CACHE_SECONDS, counts)
+    return dict(counts)
+
+
 def repository_role(repository: str, forge: providers.Forge | None = None) -> str:
     """Which list ``repository`` is registered in: project, managed, context, or neither.
 
@@ -6619,7 +8314,7 @@ def repository_role(repository: str, forge: providers.Forge | None = None) -> st
     project_read_refusal, whatever else lists it. Then managed wins. A repository in both lists is one the install writes to, and
     the write path must see it exactly as it would without the second entry.
     Consulted by the vcs `snapshot` verb to decide what credential a clone
-    gets (and, for a caller that the dispatch holds the verb for, whether
+    gets (and, with the roles that the dispatch hands the verb, whether
     the verb serves the repository), and by nothing that gates a write:
     `repository_is_managed` stays the only question `commit`, `push`, the API
     routes and the refresh route ask, and `ROLE_CONTEXT` is not an answer any
@@ -8137,8 +9832,9 @@ class ScheduleClaims:
     session credential that verified and bound. _admit_task and
     _admit_session fill Principal.schedule_claims with them only for a
     request to schedule_tool.SCHEDULE_ROUTE, so no other route's handler can
-    read them, and the route grants nothing with them yet: every verb fails
-    closed (schedule_tool.SCHEDULE_NOT_AVAILABLE).
+    read them. The route relays a call to the gateway only when they say a
+    person's own turn (interactive true, a requester) on a claims-only
+    credential; the gateway verifies the credential again and decides.
     """
 
     requester: Any
@@ -9439,11 +11135,17 @@ TASK_CREDENTIAL_MAX_LIFETIME_ENV = "A2A_TASK_CREDENTIAL_MAX_LIFETIME"
 # the log read rule (withhold_own_logs), except a local-only-shaped
 # command the read-only policy refuses, which carries a denylist or policy rule.
 RULE_TASK_CREDENTIAL = "caller.task-credential"
-# A report credential on a route outside REPORT_CREDENTIAL_ROUTES and
-# FINDINGS_READ_ROUTES.
+# A report credential on a route outside every list `_admit_task` holds it to:
+# REPORT_CREDENTIAL_ROUTES, FINDINGS_READ_ROUTES, FINDINGS_WRITE_ROUTES and the
+# reads of a listed schedule or of a built-in helper script.
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
+# An audit-report-read credential on a route outside AUDIT_REPORT_READ_CREDENTIAL_ROUTES.
+RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE = "caller.audit-report-read-credential-route"
+AUDIT_REPORT_READ_CREDENTIAL_ROUTE_REFUSED = (
+    "An audit-report-read credential names no cluster and reaches only the read routes of the audit-report store."
+)
 # A credential with a namespace target on a route outside NAMESPACE_CREDENTIAL_ROUTES.
 RULE_NAMESPACE_CREDENTIAL_ROUTE = "caller.namespace-credential-route"
 NAMESPACE_CREDENTIAL_ROUTE_REFUSED = "A credential with a namespace target reaches only the documentation relay."
@@ -9515,11 +11217,14 @@ class ProfileTaskGate:
         GKE context could name. A project target (#6667) is admitted with a
         ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
-        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES and,
-        for a findings read, to FINDINGS_READ_ROUTES. A
+        ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES,
+        for a findings read, to FINDINGS_READ_ROUTES and, for a findings
+        write, to FINDINGS_WRITE_ROUTES (`_admit_task` lists the rest). A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
-        REPO_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
+        REPO_READ_CREDENTIAL_ROUTES. An audit-report-read credential (no
+        target, ``audit_report_read_only``) likewise, and the handler holds it
+        to AUDIT_REPORT_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
         and has a namespace is admitted with ``task_namespace`` and no
         ``task_target``, and the handler holds it to
         NAMESPACE_CREDENTIAL_ROUTES; a target with an attribute outside
@@ -9570,6 +11275,8 @@ class ProfileTaskGate:
         if claims.report_only:
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
         if getattr(claims, "repo_read_only", False):
+            return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
+        if getattr(claims, "audit_report_read_only", False):
             return replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=None)
         if claims.target is None:
             # The verifier admits no other targetless shape; refused here too
@@ -9742,6 +11449,68 @@ def check_session_revocation(path: str, jti: str, issued_at: int, timeout: float
     if status != HTTPStatus.OK or not isinstance(answer, dict) or answer.get("ok") is not True:
         detail = f": {reason}" if reason else f" (status {status})"
         raise TaskCredentialRefused(f"the session credential is revoked or cannot be checked{detail} (jti {jti})")
+
+
+# The schedule tool's relay (cron epic #4685, piece 4): the revocation
+# process serves POST /schedule on the same socket, and asks the gateway over
+# the bus (a2a/sessionrevoke/relay.go). Its own ask waits up to 15 seconds, so
+# the broker waits a little longer.
+SCHEDULE_RELAY_TIMEOUT_SECONDS = 20.0
+# The most of the relay's answer read.
+SCHEDULE_RELAY_MAX_ANSWER_BYTES = 256 * 1024
+
+
+class _ScheduleRelayMalformed:
+    """The type of SCHEDULE_RELAY_MALFORMED."""
+
+
+# relay_schedule_call's answer for a call that is malformed: the broker can't
+# encode its arguments as plain JSON, or the relay answered 400.
+SCHEDULE_RELAY_MALFORMED = _ScheduleRelayMalformed()
+
+
+def relay_schedule_call(
+    path: str, pod: str, credential: str, action: str, arguments: dict[str, Any], timeout: float
+) -> dict[str, Any] | _ScheduleRelayMalformed | None:
+    """The gateway's answer to one relayed schedule tool call, SCHEDULE_RELAY_MALFORMED, or None.
+
+    SCHEDULE_RELAY_MALFORMED for a call that is the caller's malformed input:
+    arguments that aren't plain JSON (NaN or Infinity, which the relay's
+    decoder refuses), never sent, and a 400 from the relay (too large, or an
+    ask it can't parse). None for every way there is no answer: no socket, a
+    timeout, any other status than 200, or a body that isn't an answer (an
+    object with a string code and text). The caller answers None as the tool
+    not being available.
+    """
+    try:
+        body = json.dumps(
+            {"pod": pod, "ask": {"credential": credential, "action": action, "arguments": arguments}},
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except ValueError:
+        return SCHEDULE_RELAY_MALFORMED
+    connection = _UnixHTTPConnection(path, timeout)
+    try:
+        connection.request("POST", "/schedule", body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        status = response.status
+        data = response.read(SCHEDULE_RELAY_MAX_ANSWER_BYTES + 1)
+    except Exception:  # noqa: BLE001 - any failure is no answer
+        return None
+    finally:
+        connection.close()
+    if status == HTTPStatus.BAD_REQUEST:
+        return SCHEDULE_RELAY_MALFORMED
+    if status != HTTPStatus.OK or len(data) > SCHEDULE_RELAY_MAX_ANSWER_BYTES:
+        return None
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("code"), str) or not isinstance(parsed.get("text"), str):
+        return None
+    return parsed
 
 
 class SessionTurnGate:
@@ -10128,6 +11897,19 @@ def build_authenticator() -> NullAuthenticator | ServiceAccountAuthenticator:
                     PROFILE_AUDIENCE_ENV,
                     PROFILE_IDENTITIES_ENV,
                 )
+        # Session KV's audience: the fixed value, read from no variable (see
+        # DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE). Last, so each audience
+        # that the operator renders keeps its role on a collision, and this
+        # role is the one that is not conferred.
+        if DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE in audience_roles:
+            LOGGER.warning(
+                "the %s audience equals Session KV's audience %s; the session-kv role needs an "
+                "audience of its own, so it is not conferred",
+                audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE],
+                DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE,
+            )
+        else:
+            audience_roles[DEFAULT_CREDENTIAL_PROXY_SESSION_KV_AUDIENCE] = CALLER_ROLE_SESSION_KV
     else:
         # No split: one audience, which would confer no role, and a principal
         # with no role reaches every route. That is NullAuthenticator's
@@ -10415,6 +12197,248 @@ class _RequestReadDeadline:
             self.connection.settimeout(KEEPALIVE_IDLE_SECONDS)
 
 
+def _open_regular_at(dir_fd: int, name: str) -> tuple[int, os.stat_result] | None:
+    """Open `name` directly under `dir_fd` only if it is a non-symlink regular file.
+
+    Uses O_NOFOLLOW and O_NONBLOCK so neither a symlink nor a FIFO can escape
+    `dir_fd` or block open() before fstat verifies S_ISREG. Returns `(fd, stat)`
+    (caller owns closing `fd`), or None when absent, non-regular, or unreadable.
+    """
+    if name in _AGENT_API_INVALID_PATH_COMPONENTS or os.sep in name or (os.altsep and os.altsep in name):
+        return None
+    try:
+        fd = os.open(name, _AGENT_API_FILE_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        LOGGER.debug("could not open %s safely: %s", name, exc)
+        return None
+    try:
+        stat_res = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        LOGGER.debug("could not stat %s: %s", name, exc)
+        return None
+    if not stat.S_ISREG(stat_res.st_mode):
+        os.close(fd)
+        LOGGER.debug("refused non-regular file %s", name)
+        return None
+    return fd, stat_res
+
+
+def _open_regular_under(base_dir: Path, parts: Sequence[str]) -> tuple[int, os.stat_result] | None:
+    """Open `base_dir / parts...` without following any symlink below `base_dir`."""
+    if not parts:
+        return None
+    for part in parts:
+        if part in _AGENT_API_INVALID_PATH_COMPONENTS or os.sep in part or (os.altsep and os.altsep in part):
+            return None
+    try:
+        dir_fd = os.open(base_dir, _AGENT_API_ROOT_OPEN_FLAGS)
+    except OSError as exc:
+        LOGGER.debug("could not open base directory %s: %s", base_dir, exc)
+        return None
+    try:
+        for component in parts[:-1]:
+            try:
+                next_fd = os.open(component, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            except OSError as exc:
+                LOGGER.debug("could not traverse %s under %s: %s", component, base_dir, exc)
+                return None
+            old_fd, dir_fd = dir_fd, next_fd
+            os.close(old_fd)
+        return _open_regular_at(dir_fd, parts[-1])
+    finally:
+        os.close(dir_fd)
+
+
+def _read_fd_bounded(fd: int, stat_res: os.stat_result, max_bytes: int) -> bytes | None:
+    """Read at most `max_bytes` from an already-opened regular file fd.
+
+    Rejects immediately when `stat_res.st_size` already exceeds `max_bytes`,
+    and still reads in bounded chunks up to `max_bytes + 1` so a concurrently
+    growing file or misleading `st_size` can never cause an unbounded read.
+    """
+    if stat_res.st_size > max_bytes:
+        return None
+    chunks: list[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, AGENT_API_FILE_READ_CHUNK_BYTES))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    if remaining <= 0:
+        return None
+    return b"".join(chunks)
+
+
+def _read_regular_file_under(
+    base_dir: Path,
+    parts: Sequence[str],
+    max_bytes: int,
+) -> bytes | None:
+    """Open and read a bounded regular file beneath `base_dir` without following symlinks."""
+    opened = _open_regular_under(base_dir, parts)
+    if opened is None:
+        return None
+    fd, stat_res = opened
+    try:
+        data = _read_fd_bounded(fd, stat_res, max_bytes)
+        if data is None:
+            LOGGER.debug("skipping %s under %s exceeding %d bytes", "/".join(parts), base_dir, max_bytes)
+        return data
+    except OSError as exc:
+        LOGGER.debug("could not read %s under %s: %s", "/".join(parts), base_dir, exc)
+        return None
+    finally:
+        os.close(fd)
+
+
+def _is_regular_file_at(dir_fd: int, name: str) -> bool:
+    """Return True when `name` directly under `dir_fd` is a non-symlink regular file."""
+    try:
+        return stat.S_ISREG(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+@functools.lru_cache(maxsize=AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES)
+def _build_no_merge_c_yaml_loader(base_loader: type, yaml_error: type) -> type:
+    """Build a CSafeLoader subclass that refuses YAML merge keys."""
+
+    class _NoMergeCSafeLoader(base_loader):
+        def flatten_mapping(self, node: Any) -> None:
+            for key_node, _ in node.value:
+                if key_node.tag == AGENT_API_YAML_MERGE_TAG:
+                    raise yaml_error("YAML merge keys are not allowed")
+
+    return _NoMergeCSafeLoader
+
+
+@functools.lru_cache(maxsize=AGENT_API_YAML_LOADER_CACHE_MAX_ENTRIES)
+def _build_no_alias_yaml_loader(base_loader: type, alias_event: type, yaml_error: type) -> type:
+    """Build a pure-Python SafeLoader subclass that refuses YAML aliases and merge keys."""
+
+    class _NoAliasSafeLoader(base_loader):
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            if self.check_event(alias_event):
+                raise yaml_error("YAML aliases are not allowed")
+            return super().compose_node(parent, index)
+
+        def flatten_mapping(self, node: Any) -> None:
+            for key_node, _ in node.value:
+                if key_node.tag == AGENT_API_YAML_MERGE_TAG:
+                    raise yaml_error("YAML merge keys are not allowed")
+
+    return _NoAliasSafeLoader
+
+
+def _load_yaml_no_aliases(yaml_mod: Any, text: str) -> Any:
+    """Load `text` via `yaml_mod`, rejecting YAML aliases and merge keys.
+
+    Uses CSafeLoader when available (~10-17x faster on cluster configs):
+    because CParser composes nodes in C (bypassing Python compose_node), any
+    text containing an alias indicator (`*`) is pre-scanned in C via
+    `yaml_mod.parse` for `AliasEvent` before `yaml_mod.load` constructs with a
+    `CSafeLoader` subclass whose `flatten_mapping` rejects
+    `AGENT_API_YAML_MERGE_TAG`. Falls back to a pure-Python `SafeLoader`
+    subclass when `CSafeLoader` is absent.
+    """
+    c_loader = getattr(yaml_mod, "CSafeLoader", None)
+    if c_loader is not None:
+        if AGENT_API_YAML_ALIAS_PREFIX in text:
+            alias_event = yaml_mod.AliasEvent
+            for event in yaml_mod.parse(text, Loader=c_loader):
+                if isinstance(event, alias_event):
+                    raise yaml_mod.YAMLError("YAML aliases are not allowed")
+        loader = _build_no_merge_c_yaml_loader(c_loader, yaml_mod.YAMLError)
+        return yaml_mod.load(text, Loader=loader)
+    loader = _build_no_alias_yaml_loader(yaml_mod.SafeLoader, yaml_mod.AliasEvent, yaml_mod.YAMLError)
+    return yaml_mod.load(text, Loader=loader)
+
+
+def _parse_cluster_identity_from_fd(
+    fd: int,
+    stat_res: os.stat_result,
+    config_path: Path,
+    yaml_mod: Any,
+) -> dict[str, str] | None:
+    """Read, validate, and cache `cluster_identity` from an already-opened regular file fd.
+
+    Takes ownership of `fd` and closes it on every path.
+    """
+    try:
+        if yaml_mod is None:
+            return None
+        if stat_res.st_size > AGENT_API_PROFILE_CONFIG_MAX_BYTES:
+            LOGGER.debug(
+                "skipping oversized profile config %s (%d > %d bytes)",
+                config_path,
+                stat_res.st_size,
+                AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+            )
+            return None
+        cache_key = (stat_res.st_dev, stat_res.st_ino, stat_res.st_mtime_ns, stat_res.st_size)
+        with _PROFILE_IDENTITY_CACHE_LOCK:
+            if cache_key in _PROFILE_IDENTITY_CACHE:
+                cached = _PROFILE_IDENTITY_CACHE[cache_key]
+                return dict(cached) if cached is not None else None
+        raw = _read_fd_bounded(fd, stat_res, AGENT_API_PROFILE_CONFIG_MAX_BYTES)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if raw is None:
+        LOGGER.debug(
+            "skipping profile config %s exceeding %d bytes during read",
+            config_path,
+            AGENT_API_PROFILE_CONFIG_MAX_BYTES,
+        )
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    result: dict[str, str] | None = None
+    try:
+        data = _load_yaml_no_aliases(yaml_mod, text) or {}
+    except Exception:
+        data = {}
+    if isinstance(data, dict):
+        ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
+        if isinstance(ident, dict):
+            raw_project = ident.get(AGENT_API_METRIC_PROJECT_LABEL)
+            raw_cluster = ident.get(AGENT_API_METRIC_CLUSTER_LABEL)
+            raw_location = ident.get(AGENT_API_METRIC_LOCATION_LABEL)
+            if (
+                isinstance(raw_project, str)
+                and isinstance(raw_cluster, str)
+                and isinstance(raw_location, str)
+            ):
+                project = raw_project.strip()
+                cluster = raw_cluster.strip()
+                location = raw_location.strip()
+                if (
+                    project
+                    and cluster
+                    and location
+                    and len(project) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    and len(cluster) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                    and len(location) <= AGENT_API_IDENTITY_FIELD_MAX_CHARS
+                ):
+                    result = {
+                        AGENT_API_METRIC_PROJECT_LABEL: project,
+                        AGENT_API_METRIC_CLUSTER_LABEL: cluster,
+                        AGENT_API_METRIC_LOCATION_LABEL: location,
+                    }
+    if len(raw) == stat_res.st_size:
+        with _PROFILE_IDENTITY_CACHE_LOCK:
+            if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
+                _PROFILE_IDENTITY_CACHE.clear()
+            _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
+    return result
+
+
 class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     """Authenticate the external PlatformAgent API without sharing its key."""
 
@@ -10638,8 +12662,13 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         snapshot: dict[str, Any] = {}
         snapshot_path = root / AGENT_API_FLEET_SCOPE_FILE
         try:
-            if snapshot_path.is_file():
-                parsed = json.loads(snapshot_path.read_text(encoding="utf-8"))
+            raw_snapshot = _read_regular_file_under(
+                root,
+                (AGENT_API_FLEET_SCOPE_FILE,),
+                AGENT_API_FLEET_SCOPE_MAX_BYTES,
+            )
+            if raw_snapshot is not None:
+                parsed = json.loads(raw_snapshot.decode("utf-8"))
                 if isinstance(parsed, dict) and isinstance(parsed.get("projects"), list):
                     snapshot = parsed
         except Exception as exc:
@@ -10683,57 +12712,92 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         """
         profiles_dir = root / AGENT_API_PROFILES_DIR
         try:
-            if not profiles_dir.exists():
-                return [], set(), False
-            if not profiles_dir.is_dir():
-                return [], set(), True
-            dir_entries = sorted(profiles_dir.iterdir(), key=lambda p: p.name)
+            root_fd = os.open(root, _AGENT_API_ROOT_OPEN_FLAGS)
         except FileNotFoundError:
             return [], set(), False
         except OSError as exc:
-            LOGGER.debug("could not list %s: %s", profiles_dir, exc)
+            LOGGER.debug("could not open workspace root %s: %s", root, exc)
             return [], set(), True
         try:
-            import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
-        except ImportError:
-            yaml = None
-        entries: list[dict[str, Any]] = []
-        present_profiles: set[str] = set()
-        for entry in dir_entries:
-            if entry.name.startswith(".") or entry.name in AGENT_API_RESERVED_PROFILES:
-                continue
             try:
-                if not entry.is_dir():
-                    continue
+                profiles_fd = os.open(AGENT_API_PROFILES_DIR, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=root_fd)
+            except FileNotFoundError:
+                return [], set(), False
             except OSError as exc:
-                LOGGER.debug("could not inspect profile %s: %s", entry, exc)
-                present_profiles.add(entry.name)
-                continue
-            present_profiles.add(entry.name)
+                LOGGER.debug("could not open %s: %s", profiles_dir, exc)
+                return [], set(), True
+        finally:
+            os.close(root_fd)
+        try:
             try:
-                config_path = entry / AGENT_API_PROFILE_CONFIG_FILE
-                if not config_path.is_file():
+                entry_names: list[str] = []
+                with os.scandir(profiles_fd) as scan:
+                    for dent in scan:
+                        if len(entry_names) >= AGENT_API_MAX_PROFILE_ENTRIES:
+                            LOGGER.debug(
+                                "refusing %s with more than %d entries",
+                                profiles_dir,
+                                AGENT_API_MAX_PROFILE_ENTRIES,
+                            )
+                            return [], set(), True
+                        entry_names.append(dent.name)
+                entry_names.sort()
+            except OSError as exc:
+                LOGGER.debug("could not list %s: %s", profiles_dir, exc)
+                return [], set(), True
+            try:
+                import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+            except ImportError:
+                yaml = None
+            entries: list[dict[str, Any]] = []
+            present_profiles: set[str] = set()
+            for entry_name in entry_names:
+                if entry_name.startswith(".") or entry_name in AGENT_API_RESERVED_PROFILES:
                     continue
-                identity = cls._parse_cluster_identity(config_path, yaml, profiles_dir=profiles_dir)
-                if not identity:
+                try:
+                    entry_fd = os.open(entry_name, _AGENT_API_DIR_OPEN_FLAGS, dir_fd=profiles_fd)
+                except OSError as exc:
+                    if exc.errno in _AGENT_API_SKIP_PROFILE_ERRNOS:
+                        continue
+                    LOGGER.debug("could not inspect profile %s: %s", profiles_dir / entry_name, exc)
+                    present_profiles.add(entry_name)
                     continue
-                is_ready = (
-                    (entry / AGENT_API_PROFILE_SCAFFOLD_FILE).is_file()
-                    and (entry / AGENT_API_PROFILE_USER_MD_FILE).is_file()
+                try:
+                    present_profiles.add(entry_name)
+                    if yaml is None:
+                        continue
+                    opened = _open_regular_at(entry_fd, AGENT_API_PROFILE_CONFIG_FILE)
+                    if opened is None:
+                        continue
+                    identity = _parse_cluster_identity_from_fd(
+                        opened[0],
+                        opened[1],
+                        profiles_dir / entry_name / AGENT_API_PROFILE_CONFIG_FILE,
+                        yaml,
+                    )
+                    if not identity:
+                        continue
+                    is_ready = (
+                        _is_regular_file_at(entry_fd, AGENT_API_PROFILE_SCAFFOLD_FILE)
+                        and _is_regular_file_at(entry_fd, AGENT_API_PROFILE_USER_MD_FILE)
+                    )
+                except (OSError, ValueError) as exc:
+                    LOGGER.debug("could not inspect profile %s: %s", profiles_dir / entry_name, exc)
+                    continue
+                finally:
+                    os.close(entry_fd)
+                entries.append(
+                    {
+                        "profile": entry_name,
+                        "project": identity[AGENT_API_METRIC_PROJECT_LABEL],
+                        "cluster": identity[AGENT_API_METRIC_CLUSTER_LABEL],
+                        "location": identity[AGENT_API_METRIC_LOCATION_LABEL],
+                        "ready": is_ready,
+                    }
                 )
-            except (OSError, ValueError) as exc:
-                LOGGER.debug("could not inspect profile %s: %s", entry, exc)
-                continue
-            entries.append(
-                {
-                    "profile": entry.name,
-                    "project": identity[AGENT_API_METRIC_PROJECT_LABEL],
-                    "cluster": identity[AGENT_API_METRIC_CLUSTER_LABEL],
-                    "location": identity[AGENT_API_METRIC_LOCATION_LABEL],
-                    "ready": is_ready,
-                }
-            )
-        return entries, present_profiles, False
+            return entries, present_profiles, False
+        finally:
+            os.close(profiles_fd)
 
     @classmethod
     def _read_profile_identities(cls, root: Path) -> list[dict[str, Any]]:
@@ -10749,51 +12813,44 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     ) -> dict[str, str] | None:
         if yaml_mod is None:
             return None
-        base = os.path.normpath(str(profiles_dir if profiles_dir is not None else config_path.parent))
-        candidate = os.path.normpath(str(config_path))
-        if not candidate.startswith(base + os.sep):
+        # Containment check spelled with os.path.normpath / os.path.realpath
+        # and str.startswith so CodeQL's py/path-injection query recognises
+        # the sanitiser (matching _remote_head_path). Opening real_candidate
+        # after verifying no symlink indirection beneath `base` keeps
+        # O_NOFOLLOW | O_NONBLOCK + S_ISREG enforcement without passing a
+        # caller-derived directory to os.open.
+        base = os.path.normpath(os.path.abspath(str(profiles_dir if profiles_dir is not None else config_path.parent)))
+        candidate = os.path.normpath(os.path.abspath(str(config_path)))
+        base_prefix = base if base.endswith(os.sep) else base + os.sep
+        if not candidate.startswith(base_prefix):
             return None
         try:
             real_base = os.path.realpath(base)
             real_candidate = os.path.realpath(candidate)
-            if not real_candidate.startswith(real_base + os.sep):
-                return None
-            stat_res = os.stat(real_candidate)
         except OSError:
             return None
-        cache_key = (real_candidate, stat_res.st_mtime_ns, stat_res.st_size)
-        with _PROFILE_IDENTITY_CACHE_LOCK:
-            if cache_key in _PROFILE_IDENTITY_CACHE:
-                cached = _PROFILE_IDENTITY_CACHE[cache_key]
-                return dict(cached) if cached is not None else None
-        try:
-            with open(real_candidate, encoding="utf-8") as handle:
-                text = handle.read()
-        except (OSError, ValueError):
+        real_prefix = real_base if real_base.endswith(os.sep) else real_base + os.sep
+        if not real_candidate.startswith(real_prefix):
             return None
-        result: dict[str, str] | None = None
-        loader = getattr(yaml_mod, "CSafeLoader", yaml_mod.SafeLoader)
+        rel = os.path.relpath(candidate, base)
+        if real_candidate != os.path.normpath(os.path.join(real_base, rel)):
+            return None
         try:
-            data = yaml_mod.load(text, Loader=loader) or {}
-        except Exception:
-            data = {}
-        if isinstance(data, dict):
-            ident = data.get(AGENT_API_CLUSTER_IDENTITY_KEY)
-            if isinstance(ident, dict):
-                project = str(ident.get(AGENT_API_METRIC_PROJECT_LABEL) or "").strip()
-                cluster = str(ident.get(AGENT_API_METRIC_CLUSTER_LABEL) or "").strip()
-                location = str(ident.get(AGENT_API_METRIC_LOCATION_LABEL) or "").strip()
-                if project and cluster and location:
-                    result = {
-                        AGENT_API_METRIC_PROJECT_LABEL: project,
-                        AGENT_API_METRIC_CLUSTER_LABEL: cluster,
-                        AGENT_API_METRIC_LOCATION_LABEL: location,
-                    }
-        with _PROFILE_IDENTITY_CACHE_LOCK:
-            if len(_PROFILE_IDENTITY_CACHE) >= AGENT_API_IDENTITY_CACHE_MAX_ENTRIES:
-                _PROFILE_IDENTITY_CACHE.clear()
-            _PROFILE_IDENTITY_CACHE[cache_key] = dict(result) if result is not None else None
-        return result
+            fd = os.open(real_candidate, _AGENT_API_FILE_OPEN_FLAGS)
+        except OSError as exc:
+            LOGGER.debug("could not open %s safely: %s", real_candidate, exc)
+            return None
+        try:
+            stat_res = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            LOGGER.debug("could not stat %s: %s", real_candidate, exc)
+            return None
+        if not stat.S_ISREG(stat_res.st_mode):
+            os.close(fd)
+            LOGGER.debug("refused non-regular file %s", real_candidate)
+            return None
+        return _parse_cluster_identity_from_fd(fd, stat_res, config_path, yaml_mod)
 
     @classmethod
     def _read_event_watcher_status(
@@ -11020,7 +13077,12 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         not None`), drop stale counter entries for profiles that were removed
         from disk or that recovered and now uniquely map to a watched cluster in
         `clusters` (even when `up=False`, where discovery succeeded and informer
-        health is tracked separately via `clusters_up`).
+        health is tracked separately via `clusters_up`). Synthetic `scope-*`
+        profiles have no directory on disk, so they bypass the on-disk
+        staleness filter and are dropped only once their cluster is watched or
+        already counted under an on-disk profile; a scope-only cluster that
+        fails and then leaves scope stays counted until `k8s-event-watcher`
+        restarts.
         """
         if not discovery_error_profiles:
             return 0
@@ -11053,10 +13115,22 @@ class AgentAPIProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if prof != AGENT_API_EVENT_WATCHER_DIRECT_PROFILE:
                     claimants_by_triple.setdefault(triple, set()).add(prof)
 
+        # A scope-* label ends in the first 8 hex digits of sha256(project NUL location NUL cluster)
+        # (Go's ScopeProfileName). Drop one whose cluster is watched again, or whose failure is
+        # already counted under its on-disk profile.
+        settled = watched_triples | {
+            ident_by_profile[p] for p in discovery_error_profiles & present_profiles if p in ident_by_profile
+        }
+        settled_hashes = {hashlib.sha256("\0".join(t).encode()).hexdigest()[:8] for t in settled}
+
         active = 0
         watched_errored_by_triple: dict[tuple[str, str, str], int] = {}
         for prof in discovery_error_profiles:
             if not prof or prof == AGENT_API_METRIC_NO_PROFILE_VALUE:
+                continue
+            if prof.startswith(AGENT_API_EVENT_WATCHER_SCOPE_PROFILE_PREFIX):
+                if prof[-8:] not in settled_hashes:
+                    active += 1
                 continue
             if prof not in present_profiles:
                 continue
@@ -11335,6 +13409,103 @@ class ApiRelayConnectTimeout(OSError):
     """
 
 
+class ApiRelayProxyTLSInspectionError(ssl.SSLError):
+    """TLS verification failed against public roots inside an HTTPS proxy tunnel.
+
+    Raised when the Cloud API relay connects through an HTTPS proxy without the
+    explicit spec.proxy.trustCABundleForCloudAPIRelay opt-in and OpenSSL rejects
+    the certificate chain's issuer, which happens when the proxy re-signs TLS.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self._message = message
+
+    def __str__(self) -> str:
+        return self._message
+
+
+def _public_roots_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS client context using system public roots only.
+
+    OpenSSL's load_default_certs() reads SSL_CERT_FILE and SSL_CERT_DIR, which
+    carry spec.proxy.caBundleRef when a proxy CA bundle is configured. Loading
+    the compiled-in OpenSSL or OS public CA bundle directly keeps the Cloud API
+    relay verifying against public roots alone unless the admin opts in.
+    """
+    paths = ssl.get_default_verify_paths()
+    for candidate in (paths.openssl_cafile, SYSTEM_CA_BUNDLE_PATH):
+        if candidate and os.path.isfile(candidate):
+            return ssl.create_default_context(cafile=candidate)
+    if paths.openssl_capath and os.path.isdir(paths.openssl_capath):
+        return ssl.create_default_context(capath=paths.openssl_capath)
+    # Fail closed with an empty verified store rather than reading SSL_CERT_FILE.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    return context
+
+
+def _tls_inspection_exempt_pattern(host: str) -> str:
+    """Return the wildcard domain to exempt from TLS inspection for `host`.
+
+    A host under a suffix of API_RELAY_EXEMPT_KNOWN_SUFFIXES gets the wildcard
+    of that suffix. Any other host loses its first label.
+    """
+    cleaned = host.strip().rstrip(RELAY_HOST_LABEL_SEPARATOR).lower()
+    for suffix in API_RELAY_EXEMPT_KNOWN_SUFFIXES:
+        if cleaned == suffix or cleaned.endswith(f"{RELAY_HOST_LABEL_SEPARATOR}{suffix}"):
+            return f"{RELAY_EXEMPT_WILDCARD_PREFIX}{suffix}"
+    _, separator, parent = cleaned.partition(RELAY_HOST_LABEL_SEPARATOR)
+    if separator and parent:
+        return f"{RELAY_EXEMPT_WILDCARD_PREFIX}{parent}"
+    return cleaned or API_RELAY_EXEMPT_WILDCARD
+
+
+def _https_connection_via_proxy(
+    host: str,
+    port: int,
+    *,
+    timeout: float,
+    context: ssl.SSLContext,
+) -> http.client.HTTPSConnection:
+    """Open an HTTPSConnection to `host:port`, tunneling via HTTPS_PROXY when configured.
+
+    `mcp_external_transport.proxy_for` decides: it reads the proxy URL and
+    NO_PROXY of the broker's environment, as for an external MCP entry.
+    Raises `mcp_external_transport.ProxyRefused` (an `OSError`, with one word
+    and never the URL) for a proxy value in a form that module does not use:
+    an `https` URL, a URL with a user or a path, no scheme, a port out of
+    range. A direct connection never takes the place of such a proxy.
+    """
+    bare_host = host.strip(IPV6_HOST_BRACKETS)
+    proxy = mcp_external_transport.proxy_for(
+        bare_host.rstrip(RELAY_HOST_LABEL_SEPARATOR), port, os.environ
+    )
+    if proxy is not None:
+        proxy_host, proxy_port = proxy
+        conn = http.client.HTTPSConnection(
+            proxy_host,
+            proxy_port,
+            timeout=timeout,
+            context=context,
+        )
+        tunnel_headers: dict[str, str] | None = None
+        if IPV6_HOST_MARK in bare_host:
+            tunnel_headers = {
+                HTTPS_PROXY_TUNNEL_HOST_HEADER: (
+                    f"{IPV6_HOST_OPEN}{bare_host}{IPV6_HOST_CLOSE}{HTTPS_PROXY_TUNNEL_PORT_SEPARATOR}{port}"
+                )
+            }
+        conn.set_tunnel(host, port, headers=tunnel_headers)
+        setattr(conn, API_RELAY_PROXIED_ATTR, True)
+        return conn
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+    setattr(conn, API_RELAY_PROXIED_ATTR, False)
+    return conn
+
+
 class GoogleApiRelay:
     """The broker's own credential and transport for the read-only Cloud API relay.
 
@@ -11362,9 +13533,49 @@ class GoogleApiRelay:
         self._credentials: Any = None
         self._project_id = ""
         self._lock = threading.Lock()
-        # Built once: create_default_context loads the CA bundle, and a
-        # context is safe to share across connections.
-        self._tls_context = ssl.create_default_context()
+        # Built once and shared across connections. By default, verify against
+        # the system public roots only (ignoring SSL_CERT_FILE so
+        # spec.proxy.caBundleRef never silently intercepts the Cloud API relay).
+        # Opt into the combined proxy CA bundle only when the operator renders
+        # CLOUD_API_RELAY_CA_BUNDLE_ENV from spec.proxy.trustCABundleForCloudAPIRelay.
+        resolved_ca_file = os.environ.get(CLOUD_API_RELAY_CA_BUNDLE_ENV, "").strip()
+        self._uses_proxy_ca_bundle = False
+        # The opt-in is set and its bundle did not load: the 502 then says so.
+        self._proxy_ca_bundle_unloadable = False
+        if resolved_ca_file:
+            try:
+                self._tls_context = ssl.create_default_context(cafile=resolved_ca_file)
+                self._uses_proxy_ca_bundle = True
+            except (OSError, ssl.SSLError) as exc:
+                # Never crash the broker at startup on a malformed or missing
+                # spec.proxy.caBundleRef Secret; fail closed to public roots
+                # only so other routes stay up while TLS-inspected Google calls
+                # fail closed.
+                LOGGER.warning(
+                    "Cloud API relay CA bundle could not be loaded (%s); falling back to public roots only",
+                    type(exc).__name__,
+                )
+                self._tls_context = _public_roots_ssl_context()
+                self._proxy_ca_bundle_unloadable = True
+        else:
+            self._tls_context = _public_roots_ssl_context()
+        # The context for an external MCP entry (`external_connection`). It is
+        # its own context because its decision is not the one above: row 21 of
+        # docs/designs/external-mcp-servers.md accepted that an external entry
+        # trusts spec.proxy.caBundleRef when the admin set it, and this default
+        # context reads that bundle from SSL_CERT_FILE. A call on it carries
+        # the vendor's key and never the Google token, so
+        # spec.proxy.trustCABundleForCloudAPIRelay does not reach it. Do not
+        # pass `_tls_context` to an external entry: behind a proxy that
+        # re-signs TLS the entry would then need the Cloud API opt-in, which
+        # also gives the proxy the Google token.
+        # Python's default already refuses TLS 1.0 and 1.1; this states the
+        # floor on the context itself. The floor is set on a local name and
+        # with the literal version, before the attribute holds the context:
+        # CodeQL's py/insecure-protocol reads no other form as a floor.
+        external_context = ssl.create_default_context()
+        external_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._external_tls_context = external_context
 
     def authorization_header(self) -> str:
         """`Bearer <token>` for the broker's identity, refreshed if it has lapsed."""
@@ -11390,9 +13601,44 @@ class GoogleApiRelay:
         with self._lock:
             return self._project_id
 
+    def tls_context(self) -> ssl.SSLContext:
+        """The context for a connection that carries the broker's Google token.
+
+        The public roots only, or the opt-in bundle when the operator set
+        CLOUD_API_RELAY_CA_BUNDLE_ENV. The fleet Kubernetes relay uses it for
+        a DNS endpoint, which has no cluster CA to pin: that connection
+        carries the same token through the same proxy as a Cloud API call.
+        """
+        return self._tls_context
+
+    def proxy_tls_inspection_error(
+        self, connection: http.client.HTTPConnection, host: str, exc: ssl.SSLCertVerificationError
+    ) -> ApiRelayProxyTLSInspectionError | None:
+        """The clear error for `exc`, or None when `exc` is not a proxy that re-signs TLS.
+
+        It is one when the connection went through the proxy tunnel on this
+        relay's context, the relay does not trust the bundle of the proxy, and
+        OpenSSL refused the issuer of the chain. A wrong name, an expired
+        certificate and a direct connection stay the generic failure.
+        """
+        if (
+            not getattr(connection, API_RELAY_PROXIED_ATTR, False)
+            or self._uses_proxy_ca_bundle
+            or exc.verify_code not in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
+        ):
+            return None
+        template = (
+            API_RELAY_TLS_INSPECTION_BUNDLE_UNLOADABLE_MESSAGE
+            if self._proxy_ca_bundle_unloadable
+            else API_RELAY_TLS_INSPECTION_MESSAGE
+        )
+        return ApiRelayProxyTLSInspectionError(
+            template.format(host=host, exempt=_tls_inspection_exempt_pattern(host), field=API_RELAY_OPT_IN_FIELD)
+        )
+
     def connection(self, host: str) -> http.client.HTTPConnection:
         """A fresh TLS connection to `host`, with the connect bounded."""
-        return http.client.HTTPSConnection(
+        return _https_connection_via_proxy(
             host,
             API_RELAY_UPSTREAM_PORT,
             timeout=API_RELAY_CONNECT_TIMEOUT_S,
@@ -11405,7 +13651,8 @@ class GoogleApiRelay:
         It goes through the proxy that the broker's environment names, or
         direct with the address check of `mcp_external_transport`. It is the
         seam a test replaces for an external host, as `connection` is for a
-        Google host.
+        Google host. TLS is made with `_external_tls_context`, not with the
+        context of the Google hosts: `__init__` says why.
 
         This call raises `mcp_external_transport.ProxyRefused` (an `OSError`)
         for a proxy value that the module does not use, and
@@ -11415,7 +13662,7 @@ class GoogleApiRelay:
         `AddressRefused` comes later, from the connect inside `fetch`.
         """
         return mcp_external_transport.connection_for(
-            entry, os.environ, context=self._tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
+            entry, os.environ, context=self._external_tls_context, timeout=API_RELAY_CONNECT_TIMEOUT_S
         )
 
     @staticmethod
@@ -11475,6 +13722,11 @@ class GoogleApiRelay:
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                inspection = self.proxy_tls_inspection_error(connection, host, exc)
+                if inspection is not None:
+                    raise inspection from exc
+                raise
             # http.client's timeout is per socket operation, not total. The
             # deadline is applied by re-arming the socket before each read
             # with whatever is left of it. The reference is taken once:
@@ -15357,6 +17609,7 @@ _GIT_PROBE_ENVIRONMENT = {
     "GIT_ALLOW_PROTOCOL": "https",
     "GIT_CONFIG_NOSYSTEM": "1",
     "KUBECTL_KUBERC": "false",
+    "KUBERC": "off",
 }
 
 
@@ -15663,11 +17916,20 @@ def _wait_for_watch_read(
     if client_fd < 0:
         return WATCHER_WAIT_PEER_CLOSED
     poller = select.poll()
-    poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
-    # a peer that shut only its writing half (SHUT_WR) after sending GET is
-    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
-    poller.register(client_fd, select.POLLHUP | select.POLLERR)
+    poller.register(upstream_fd, WATCHER_UPSTREAM_POLL_EVENTS)
+    is_unix_client = getattr(client_sock, "family", None) == getattr(socket, "AF_UNIX", -1)
+    tcp_gone_events = CALLER_GONE_EVENTS | WATCHER_TCP_POLLRDHUP
+    tcp_no_read_events = WATCHER_UNIX_CLIENT_POLL_EVENTS | WATCHER_TCP_POLLRDHUP
+    if is_unix_client:
+        # On Unix domain sockets (Envoy-fronted topology), POLLHUP distinguishes
+        # close() from a half-closed (SHUT_WR) peer still reading the stream.
+        poller.register(client_fd, WATCHER_UNIX_CLIENT_POLL_EVENTS)
+    else:
+        # On TCP sockets, a peer close() sends TCP FIN (CLOSE_WAIT), which
+        # delivers POLLIN | POLLRDHUP on Linux (and POLLIN on BSD/macOS) without
+        # POLLHUP. Watch POLLRDHUP and verify POLLIN via non-blocking MSG_PEEK.
+        tcp_client_events = tcp_no_read_events | select.POLLIN
+        poller.register(client_fd, tcp_client_events)
     poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
     while True:
         now = time.monotonic()
@@ -15683,8 +17945,32 @@ def _wait_for_watch_read(
         wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
         ready = dict(poller.poll(wait_ms))
         client_events = ready.get(client_fd, 0)
-        if client_events & CALLER_GONE_EVENTS:
-            return WATCHER_WAIT_PEER_CLOSED
+        if client_events:
+            if is_unix_client:
+                if client_events & CALLER_GONE_EVENTS:
+                    return WATCHER_WAIT_PEER_CLOSED
+            else:
+                if client_events & tcp_gone_events:
+                    return WATCHER_WAIT_PEER_CLOSED
+                if client_events & select.POLLIN:
+                    prev_timeout = client_sock.gettimeout()
+                    try:
+                        client_sock.setblocking(False)
+                        peeked = client_sock.recv(1, socket.MSG_PEEK)
+                    except (BlockingIOError, InterruptedError):
+                        pass
+                    except OSError:
+                        return WATCHER_WAIT_PEER_CLOSED
+                    else:
+                        if not peeked:
+                            return WATCHER_WAIT_PEER_CLOSED
+                        # Unexpected unread client bytes (e.g. pipelined data):
+                        # drop POLLIN so MSG_PEEK does not busy-spin, while
+                        # keeping POLLRDHUP / POLLHUP / POLLERR active.
+                        poller.modify(client_fd, tcp_no_read_events)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            client_sock.settimeout(prev_timeout)
         if ready.get(upstream_fd, 0):
             return WATCHER_WAIT_READY
 
@@ -16272,6 +18558,10 @@ class CommandExecutor:
             # the shared PVC, which is deployment geometry and not a control.
             # This turns the feature off outright so the property survives
             # someone rearranging the mounts. Nothing here needs kuberc.
+            # KUBERC=off is the switch: kubectl 1.36 and 1.38 both obey it.
+            # KUBECTL_KUBERC=false is the feature gate of kubectl before 1.38,
+            # which 1.38 no longer reads; it stays for an older binary.
+            "KUBERC": "off",
             "KUBECTL_KUBERC": "false",
             # git is the one allowed executable that takes both its transport
             # and its hook programs from configuration, and two of the three
@@ -17444,6 +19734,30 @@ class CommandExecutor:
         It is a short call to the minter either way, not a listing.
         """
         return self._execute(argv, cwd=cwd)
+
+    def execute_helper_read(self, argv: list[str], timeout_seconds: int, caller: socket.socket | None = None) -> ExecutionResult:
+        """Run one of the broker's own fixed reads (the sa-role-watch and upgrade-readiness watch routes), bounded by ``timeout_seconds``.
+
+        Not agent-selected: the route builds the argv and the caller sends
+        none. kubectl or gcloud alone, on the broker's own credential: kubectl
+        on the base kubeconfig, the broker's own cluster, and no pool member
+        (the scoped pool bounds what the agent's commands reach, and this is
+        not one), held to the install's exclusions as any ambient kubectl is. ``caller`` is
+        the connection the read answers: its hang-up stops the read.
+        """
+        executable = argv[0] if argv else ""
+        if executable not in SA_ROLE_WATCH_EXECUTABLES:
+            raise ValueError("executable is not one the helper reads run")
+        executable_path = self.executables.get(executable)
+        if not executable_path:
+            raise RuntimeError(f"supported executable is unavailable: {executable}")
+        command = [executable_path, *argv[1:]]
+        if executable == "kubectl":
+            ambient = self._ambient_target()
+            if ambient is not None:
+                self._refuse_excluded(ambient)
+            command = [executable_path, f"--request-timeout={DEFAULT_KUBECTL_REQUEST_TIMEOUT}", *argv[1:]]
+        return self._execute(command, timeout_seconds=timeout_seconds, caller=caller)
 
     def tls_refusal(self, output: str):
         """The FORGE_TLS_UNTRUSTED refusal git's `output` stands for, or None.
@@ -19201,7 +21515,10 @@ def build_vcs_broker(
     # One count for every API call this process sends to a forge: the request
     # path's two transports, the readings sweep's, and the identity lookups
     # each makes. The metrics endpoint reports it.
-    budget = forge_budget.ForgeBudget(calls_per_window=forge_budget.calls_per_hour_setting())
+    budget = forge_budget.ForgeBudget(
+        calls_per_window=forge_budget.calls_per_hour_setting(),
+        calls_configured=forge_budget.calls_per_hour_configured(),
+    )
     if metrics is not None:
         metrics.forge_budget = budget
     broker = vcs_broker.VcsBroker(
@@ -19239,6 +21556,7 @@ def build_vcs_broker(
             os.environ.get(vcs_readings.GITHUB_APP_ID_ENV, "").strip() or None,
         ),
     )
+    budget.repositories = lambda: forge_pace_repositories(broker.registry)
     LOGGER.info(
         "version control enabled root=%s forges=%s",
         executor.vcs_root,
@@ -20210,11 +22528,13 @@ class ProxyMetrics:
         self._tool_invocations: dict[tuple[str, str, str], int] = {}
         self._requests: dict[tuple[str, str], int] = {}
         self._vcs: dict[tuple[str, str, str], int] = {}
+        self._confinement: dict[tuple[str, str, str, str], int] = {}
         # The forge-call budget whose counts `render` reports; None renders none.
         self.forge_budget: forge_budget.ForgeBudget | None = None
         # The shared proposal listing whose lag and age `render` reports; None renders none.
         self.proposal_listings: proposal_listing.ProposalListing | None = None
         self._decision_memory_checks: dict[str, int] = {}
+        self._decision_memory_prs_scanned: int = 0
         # The sweep's last reading of each kind, None until the first; a
         # withheld reading leaves the previous one here.
         self._outcomes: vcs_readings.OutcomesReading | None = None
@@ -20349,11 +22669,29 @@ class ProxyMetrics:
         with self._lock:
             self._vcs[key] = self._vcs.get(key, 0) + 1
 
+    def record_confinement(self, tool: str, subcommand: str, outcome: str, flag: str) -> None:
+        # A word outside the closed sets is the broker's own fault: an unknown
+        # outcome counts as a refusal and an unknown flag as LABEL_OTHER, so a
+        # value can never open a series of its own.
+        if outcome not in CONFINEMENT_OUTCOMES:
+            outcome = CONFINEMENT_REFUSED
+        if flag != CONFINEMENT_FLAG_NONE and flag not in task_confinement.CONFINEMENT_FLAGS:
+            flag = LABEL_OTHER
+        key = (tool, subcommand, outcome, flag)
+        with self._lock:
+            self._confinement[key] = self._confinement.get(key, 0) + 1
+
     def record_decision_memory_check(self, verdict: str) -> None:
         if verdict not in DECISION_MEMORY_VERDICTS:
             verdict = DECISION_MEMORY_VERDICT_ERROR
         with self._lock:
             self._decision_memory_checks[verdict] = self._decision_memory_checks.get(verdict, 0) + 1
+
+    def record_decision_memory_prs_scanned(self, count: int) -> None:
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            return
+        with self._lock:
+            self._decision_memory_prs_scanned += count
 
     def set_readings(
         self,
@@ -20596,6 +22934,77 @@ class ProxyMetrics:
                     f'{metric}{{{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}",'
                     f'{VCS_RESOURCE_LABEL}="{_escape_label_value(resource)}"}} {reading[index]}'
                 )
+        return lines + self._forge_pace_lines(budget, provider_label)
+
+    @staticmethod
+    def _forge_pace_lines(budget: forge_budget.ForgeBudget, provider_label: Callable[[str], str]) -> list[str]:
+        """The pace series: one entry a provider that has a host paced at the assumed figure."""
+        lines = [
+            f"# HELP {VCS_FORGE_PACE_WATCHED_METRIC} Seconds the broker's forge-call budget has watched. Under an hour, a pace warning that is absent is not yet known to be over.",
+            f"# TYPE {VCS_FORGE_PACE_WATCHED_METRIC} gauge",
+            f"{VCS_FORGE_PACE_WATCHED_METRIC} {budget.watched_seconds():.3f}",
+        ]
+        # Of a provider's hosts, the one that refuses, then the one behind,
+        # then the one that needs the largest figure: the label set stays
+        # closed, and a refusing host is never hidden by one that is behind.
+        shown: dict[str, forge_budget.Pace] = {}
+        for pace in budget.pace():
+            label = provider_label(pace.provider)
+            known = shown.get(label)
+            rank = (pace.refused, pace.behind, pace.needed or 0)
+            if known is None or rank > (known.refused, known.behind, known.needed or 0):
+                shown[label] = pace
+        entries = sorted(shown.items())
+
+        def family(metric: str, text: str, rows: list[str]) -> None:
+            lines.extend([f"# HELP {metric} {text}", f"# TYPE {metric} gauge", *rows])
+
+        def row(metric: str, provider: str, value: int, extra: str = "") -> str:
+            return f'{metric}{{{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"{extra}}} {value}'
+
+        family(
+            VCS_FORGE_PACE_CALLS_METRIC,
+            f"The calls an hour the broker assumes of a provider's forge that reports no request quota, by provider and by where the figure came from (source): default, or configured in {forge_budget.CALLS_PER_HOUR_ENV}. Absent for a forge that reports its quota.",
+            [
+                row(VCS_FORGE_PACE_CALLS_METRIC, provider, pace.calls_per_hour, f',{VCS_PACE_SOURCE_LABEL}="{pace.source}"')
+                for provider, pace in entries
+            ],
+        )
+        family(
+            VCS_FORGE_PACE_REPOSITORIES_METRIC,
+            "The managed repositories that spend one request quota of that forge: the whole host's, or on a forge that keeps a quota per repository owner (GitHub) those of the owner that needs the largest figure. Absent when the list could not be read.",
+            [
+                row(VCS_FORGE_PACE_REPOSITORIES_METRIC, provider, pace.repositories)
+                for provider, pace in entries
+                if pace.repositories is not None
+            ],
+        )
+        family(
+            VCS_FORGE_PACE_NEEDED_METRIC,
+            "The calls an hour those repositories need of the assumed figure for the jobs that walk the list to keep their timer: arithmetic from the list's length, not a measurement. Absent when the repositories are not counted, when no job with a known cost has asked, or when the forge counts its limit over a window too short for an hourly figure to hold (GitLab's minute).",
+            [
+                row(VCS_FORGE_PACE_NEEDED_METRIC, provider, pace.needed)
+                for provider, pace in entries
+                if pace.needed is not None
+            ],
+        )
+        family(
+            VCS_FORGE_PACE_REFUSALS_METRIC,
+            "Calls that forge refused for rate limit in the last hour while the broker paced it at the assumed figure.",
+            [row(VCS_FORGE_PACE_REFUSALS_METRIC, provider, pace.refusals) for provider, pace in entries],
+        )
+        family(
+            VCS_FORGE_PACE_WARNING_METRIC,
+            "1 while a warning on the assumed figure is raised, else 0, by provider and warning: behind (the jobs that walk the list are held at the figure) or refused (the forge refuses calls at it).",
+            [
+                row(
+                    VCS_FORGE_PACE_WARNING_METRIC, provider, int(raised),
+                    f',{VCS_PACE_WARNING_LABEL}="{warning}"',
+                )
+                for provider, pace in entries
+                for warning, raised in ((forge_budget.PACE_BEHIND, pace.behind), (forge_budget.PACE_REFUSED, pace.refused))
+            ],
+        )
         return lines
 
     def _proposal_listing_lines(self) -> list[str]:
@@ -20638,7 +23047,9 @@ class ProxyMetrics:
             invocations = sorted(self._tool_invocations.items())
             requests = sorted(self._requests.items())
             vcs = sorted(self._vcs.items())
+            confinement = sorted(self._confinement.items())
             decision_memory_checks = sorted(self._decision_memory_checks.items())
+            decision_memory_prs_scanned = self._decision_memory_prs_scanned
             outcomes = self._outcomes
             details = self._details
             reading_failures = sorted(self._reading_failures.items())
@@ -20766,6 +23177,17 @@ class ProxyMetrics:
                 f'{TOOL_STATUS_LABEL}="{_escape_label_value(status)}",'
                 f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
             )
+        lines += [
+            f"# HELP {TASK_CONFINEMENT_METRIC} Profile callers' exec requests judged against their task's target, by tool, subcommand, outcome ({CONFINEMENT_ADMITTED}, {CONFINEMENT_ADMITTED_LOCAL}, {CONFINEMENT_REFUSED}, {CONFINEMENT_REFUSED_DENYLIST}) and the flag a refusal named ({CONFINEMENT_FLAG_NONE} on an admit, {LABEL_OTHER} for a refusal that named none).",
+            f"# TYPE {TASK_CONFINEMENT_METRIC} counter",
+        ]
+        for (tool, subcommand, outcome, flag), count in confinement:
+            lines.append(
+                f'{TASK_CONFINEMENT_METRIC}{{tool="{_escape_label_value(tool)}",'
+                f'subcommand="{_escape_label_value(subcommand)}",'
+                f'{CONFINEMENT_OUTCOME_LABEL}="{_escape_label_value(outcome)}",'
+                f'{CONFINEMENT_FLAG_LABEL}="{_escape_label_value(flag)}"}} {count}'
+            )
         lines += self._forge_budget_lines()
         lines += self._proposal_listing_lines()
         lines += [
@@ -20776,6 +23198,11 @@ class ProxyMetrics:
             lines.append(
                 f'{DECISION_MEMORY_CHECKS_METRIC}{{{DECISION_MEMORY_VERDICT_LABEL}="{_escape_label_value(verdict)}"}} {count}'
             )
+        lines += [
+            f"# HELP {DECISION_MEMORY_PRS_SCANNED_METRIC} Pull requests fetched from a forge for decision-memory scanning.",
+            f"# TYPE {DECISION_MEMORY_PRS_SCANNED_METRIC} counter",
+            f"{DECISION_MEMORY_PRS_SCANNED_METRIC} {decision_memory_prs_scanned}",
+        ]
         # Wall clock, as the readings' `taken_at` is.
         now = time.time()
         self._render_readings(lines, outcomes, details, reading_failures, now)
@@ -21461,13 +23888,18 @@ def mcp_relay_decision(
 
     A profile worker (#3658) reaches the relay only inside a task: a warm pod
     between tasks holds no task credential, so it gets no reads. With one, it
-    is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential counts as
-    none, and a claims-only one never arrives as a task (ProfileTaskGate.admit).
+    is held to mcp_policy.PROFILE_SERVER_TOOLS; a report credential and an
+    audit-report-read one count as none, and a claims-only one never arrives
+    as a task (ProfileTaskGate.admit).
     Everyone else gets the table.
     """
     if principal is None or principal.role != CALLER_ROLE_PROFILE:
         return mcp_policy.evaluate(server_name, message), None
     offered = mcp_policy.PROFILE_SERVER_TOOLS.get(server_name, frozenset())
+    # An audit-report-read credential confines nothing, so it is no task here:
+    # the check below then answers as for a caller with no credential.
+    if getattr(principal.task, "audit_report_read_only", False):
+        principal = replace(principal, task=None)
     # A report credential confines nothing, so it is no task here (#5619), and
     # nor is a repository-read one (#8290).
     if principal.task is None or getattr(principal.task, "report_only", False) or getattr(principal.task, "repo_read_only", False):
@@ -21555,6 +23987,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # The executor's own reader in `main`, so a profile task's target and the
     # kubeconfig paths judge one copy of spec.scope.exclude.clusters.
     exclusions: scope_exclude.Exclusions = scope_exclude.Exclusions()
+    # The tier permissions file, installed by main from the environment; the
+    # default reads none and narrows no tier (tier_permissions).
+    tier_permissions: tier_permissions.TierPermissions = tier_permissions.TierPermissions("")
     # The profile role's, the same way (profile_slot_limit_from_env).
     profile_slots: "SessionSlots | None" = None
     # The resource watermark gate, installed by serve() beside the executor;
@@ -21652,6 +24087,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # its route answers with the MCP relay's refusal for a server it doesn't
     # know (_handle_schedule_tool).
     schedule_tool_enabled: bool = False
+    # The schedule relay's socket (relay_schedule_call): the revocation
+    # process's.
+    schedule_relay_socket: str = SESSION_REVOCATIONS_SOCKET
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -21665,9 +24103,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # a permitted findings read 503. An exec pod has none either, and answers
     # each findings path 404 ahead of this (exec_pod_serves).
     findings_relay: FindingsRelay | None = None
-    # FINDINGS_READ_PROFILES_ENV, set by serve(): the profiles whose built-in
-    # scheduled runs read the findings queue. Empty: no profile task reads it.
-    findings_read_profiles: frozenset[str] = frozenset()
+    # FINDINGS_READ_PAIRS_ENV, set by serve(): the pairs of a profile and the
+    # stream of a built-in schedule whose runs read the findings queue. Empty:
+    # no profile task reads it.
+    findings_read_pairs: frozenset[tuple[str, str]] = frozenset()
+    # FINDINGS_WRITE_STREAMS_ENV, set by serve(): the table of streams, the
+    # queue verbs of each stream. None (unset, unreadable, a test that has not
+    # set it): no profile task writes the queue.
+    findings_write_streams: Mapping[str, FindingsWriteRow] | None = None
     # PLANNER_PROFILE_ENV, set by serve(): the one profile whose tasks read a
     # `project_repos` repository. Empty: none does.
     planner_profile: str = ""
@@ -21757,13 +24200,21 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         commands; one with a credential that fails is refused whole, so a
         stale or foreign credential is loud rather than quietly downgraded.
         The token is never logged; a bound one is, by jti, in ``caller``. A
-        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES
-        and, for a findings read, to FINDINGS_READ_ROUTES:
-        anything else is answered 403 with ``caller.report-credential-route``.
+        report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES,
+        except the version-control read verbs (report_vcs_read_permits), the
+        sa-role-watch reads (report_sa_role_watch_permits), the
+        upgrade-readiness watch's (report_upgrade_readiness_watch_permits),
+        the listing-none watch's (report_listing_none_watch_permits), the
+        weekday recap's events read (report_eod_report_permits), for a
+        findings read, FINDINGS_READ_ROUTES and, for a findings write,
+        FINDINGS_WRITE_ROUTES: anything else is answered 403 with
+        ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
-        with ``caller.repo-read-credential-route``, and a credential with a
+        with ``caller.repo-read-credential-route``, an audit-report-read
+        credential to AUDIT_REPORT_READ_CREDENTIAL_ROUTES, with
+        ``caller.audit-report-read-credential-route``, and a credential with a
         namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
-        ``caller.namespace-credential-route``. The line of each of these three
+        ``caller.namespace-credential-route``. The line of each of these four
         refusals carries the tool-execution audit mapping with the rule and
         the task keys of the credential (`_route_policy_audit`).
         """
@@ -21802,13 +24253,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return False
         task = self.principal.task
-        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
+        if task is not None and getattr(task, "report_only", False) and not report_credential_permits(self.command, self.path) and not findings_write_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path) and not report_sa_role_watch_permits(task, self.command, self.path) and not report_upgrade_readiness_watch_permits(task, self.command, self.path) and not report_listing_none_watch_permits(task, self.command, self.path) and not report_eod_report_permits(task, self.command, self.path) and not findings_read_permits(self.command, self.path):
             # Default deny (REPORT_CREDENTIAL_ROUTES): a credential with no
             # target never reaches a route that confines by one. A schedule
             # REPORT_VCS_READ_SCHEDULES lists also reaches the version-control
-            # read verbs (I-145). A report credential also passes on a findings
-            # read route (FINDINGS_READ_ROUTES), where findings_read_permitted
-            # decides the read.
+            # read verbs (I-145), and a built-in run of the helpers profile's
+            # sa-role-watch script its three reads, and of its
+            # upgrade-readiness-watch script its two, and of its listing-none-watch
+            # script its one (#5622), and of its weekday recap script the
+            # events read (#10605). A report credential
+            # also passes on a findings read route (FINDINGS_READ_ROUTES), where
+            # findings_read_permitted decides the read, and on the two findings
+            # write routes (FINDINGS_WRITE_ROUTES), where findings_write_permitted
+            # decides the write.
             LOGGER.warning(
                 "refused a report credential outside the audit-report routes method=%s path=%s principal=%s",
                 _sanitize_for_logging(self.command),
@@ -21822,7 +24279,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "status": "blocked",
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPORT_CREDENTIAL_ROUTE,
-                    "message": "A report credential names no cluster and reaches only the audit-report routes, and the version-control read verbs for a schedule the broker lists.",
+                    "message": "A report credential names no cluster and reaches only the audit-report routes, the version-control read verbs for a schedule the broker lists, the findings read routes, the two findings write routes, and the sa-role-watch, upgrade-readiness-watch, listing-none-watch and weekday recap reads for a built-in run of that helper script on the helpers profile.",
                 },
             )
             return False
@@ -21843,6 +24300,31 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPO_READ_CREDENTIAL_ROUTE,
                     "message": "A repository-read credential names no cluster and reaches only the version-control read routes.",
+                },
+            )
+            return False
+        if (
+            task is not None
+            and getattr(task, "audit_report_read_only", False)
+            and not audit_report_read_credential_permits(self.command, self.path)
+        ):
+            # Default deny (AUDIT_REPORT_READ_CREDENTIAL_ROUTES): an
+            # audit-report-read credential reaches the read routes of the
+            # audit-report store and nothing else.
+            LOGGER.warning(
+                "refused an audit-report-read credential outside the read routes of the audit-report store method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+                extra=self._route_policy_audit(RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": RULE_AUDIT_REPORT_READ_CREDENTIAL_ROUTE,
+                    "message": AUDIT_REPORT_READ_CREDENTIAL_ROUTE_REFUSED,
                 },
             )
             return False
@@ -21949,6 +24431,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return False
+        if principal.role == CALLER_ROLE_SESSION_KV and (
+            self.command != SESSION_KV_ROLE_METHOD or self.path not in SESSION_KV_ROLE_ROUTES
+        ):
+            # Session KV reaches its two report routes by one method. As for
+            # the receiver above, ROUTE_ROLES cannot say "POST alone" or "this
+            # path and nothing under it"; and a path that the table does not
+            # name is open to every role, which this role is not given.
+            LOGGER.warning(
+                "refused Session KV a route that is not one of its two reports method=%s path=%s",
+                self.command,
+                _sanitize_for_logging(self.path),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "error": "this route is not available to this caller",
+                    "code": "CALLER_ROLE_FORBIDDEN",
+                },
+            )
+            return False
         needed = required_roles(self.path)
         if not needed or principal.role in needed:
             return True
@@ -22018,6 +24520,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         the role again to choose its credential, and it is held there to this
         set (`VcsBroker.snapshot`).
         """
+        return self._managed_and_project_roles(verb, role)
+
+    def _clone_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """The repository roles that the dispatch admits a `clone` for.
+
+        Managed, and project when project_read_refusal admits the caller. The
+        verb reads the role again to choose its credential, and it is held
+        there to this set (`VcsBroker.clone`).
+        """
+        return self._managed_and_project_roles(verb, role)
+
+    def _managed_and_project_roles(self, verb: str, role: Any) -> frozenset[str]:
+        """Managed, and project when project_read_refusal admits this request's caller."""
         if self._project_read_rule(verb, role) is None:
             return frozenset({ROLE_MANAGED, ROLE_PROJECT})
         return frozenset({ROLE_MANAGED})
@@ -22032,10 +24547,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         An unreadable project list on a gated verb is left to the managed
         list's gate, which reads the project list first (repository_is_managed)
         and so answers its own 503, whatever the managed list holds. On a
-        role-selected verb it is a 503 here: that verb's broker call
-        reads the lists again to choose its credential, and a read that
-        succeeds there would pick the project's credential for a caller this
-        gate never admitted.
+        role-selected verb it is a 503 here: no later gate asks the lists
+        for that verb, and its broker call reads lists that cannot be read as
+        unregistered.
 
         A refused caller gets the answer an unregistered repository gets, so
         the refusal does not say which names are project repositories; the
@@ -22241,6 +24755,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if is_audit_report_path(self.path):
             self._handle_audit_reports()
             return
+        if self.path.startswith(SA_ROLE_WATCH_PREFIX):
+            self._handle_sa_role_watch()
+            return
+        if self.path.startswith(UPGRADE_READINESS_WATCH_PREFIX):
+            self._handle_upgrade_readiness_watch()
+            return
+        if self.path.startswith(LISTING_NONE_WATCH_PREFIX):
+            self._handle_listing_none_watch()
+            return
+        if self.path.startswith(EOD_REPORT_PREFIX):
+            self._handle_eod_report()
+            return
         if is_findings_path(self.path):
             self._handle_findings_read()
             return
@@ -22352,6 +24878,363 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:  # noqa: N802
         self._serve_audit_report_write()
+
+    def _log_helper_read(self, tool: str, subcommands: Mapping[str, str], status: str, rule: str | None = None) -> None:
+        # The tool word, the method, the caller, the status word and the path:
+        # never the token, an argv or an answer. The line is the route's
+        # tool-execution audit record: its own request id, closed labels, the
+        # rule of a refusal, and the task keys of the caller's verified
+        # credential (`_task_audit`). It is an info line for a status of
+        # HELPER_READ_INFO_STATUSES, else a warning line.
+        principal = getattr(self, "principal", None)
+        LOGGER.log(
+            logging.INFO if status in HELPER_READ_INFO_STATUSES else logging.WARNING,
+            HELPER_READ_LOG,
+            tool,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            status,
+            _sanitize_for_logging(self.path, max_length=HELPER_READ_PATH_LOG_LENGTH),
+            extra=self._task_audit(
+                status, str(uuid.uuid4()), tool, helper_read_audit_subcommand(self.path, subcommands), rule=rule,
+            ),
+        )
+
+    def _handle_sa_role_watch(self) -> None:
+        """Answer one of the sa-role-watch helper's reads (#5622), run by the broker itself.
+
+        After authentication, the role table (the profile role alone), the
+        task gate, the drain and the exec pod. The caller must hold a report
+        credential that report_sa_role_watch_permits admits for this request;
+        anyone else, a profile task with a target or no credential included,
+        is answered 403. The broker then reads in its own install namespace
+        with fixed argvs (sa_role_watch_answer): a policy only for a project
+        the derivation names (403 otherwise). A failed read is a 502 with a
+        plain text, never a command's output. Each exit writes the route's
+        audit record (`_log_helper_read`).
+        """
+        audit = functools.partial(self._log_helper_read, SA_ROLE_WATCH_AUDIT_TOOL, SA_ROLE_WATCH_AUDIT_SUBCOMMANDS)
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_sa_role_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused an sa-role-watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_SA_ROLE_WATCH_ROUTE)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_SA_ROLE_WATCH_ROUTE,
+                    "message": "These reads are the sa-role-watch helper script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        route, project = sa_role_watch_route(self.path) or ("", None)
+        ns = os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
+        executor = getattr(self, "executor", None)
+        if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(ns) or executor is None:
+            audit(audit_report_audit_status(HTTPStatus.SERVICE_UNAVAILABLE))
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": SA_ROLE_WATCH_NO_NAMESPACE})
+            return
+        caller = getattr(self, "connection", None)
+        read = sa_role_watch_reader(lambda argv, bound: executor.execute_helper_read(argv, bound, caller=caller), ns)
+        # The profile role's own share and its admission class, as /v1/exec
+        # and the vcs routes take them: this route is the profile role's alone.
+        try:
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                body = sa_role_watch_answer(route, project, ns, read)
+        except SaRoleWatchProjectRefused:
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_SA_ROLE_WATCH_PROJECT)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_SA_ROLE_WATCH_PROJECT,
+                    "message": SA_ROLE_WATCH_PROJECT_REFUSED,
+                },
+            )
+            return
+        except (CallerHungUp, HelperReadAbandoned):
+            # The caller hung up mid-read: no one reads an answer, and a 502
+            # here would count a broker failure that didn't happen.
+            audit(AUDIT_STATUS_ABANDONED)
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("an sa-role-watch read %s: %s", _busy_phrase(exc), exc)
+            audit(AUDIT_STATUS_BUSY)
+            self._busy(exc)
+            return
+        # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
+        except SaRoleWatchReadFailed as exc:
+            LOGGER.warning("an sa-role-watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("an sa-role-watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
+            return
+        audit(audit_report_audit_status(HTTPStatus.OK))
+        self._json(HTTPStatus.OK, body)
+
+    def _handle_upgrade_readiness_watch(self) -> None:
+        """Answer one of the upgrade-readiness watch's reads (#5622), run by the broker itself.
+
+        As _handle_sa_role_watch: after authentication, the role table (the
+        profile role alone), the task gate, the drain and the exec pod, the
+        caller must hold a report credential that
+        report_upgrade_readiness_watch_permits admits for this request, or is
+        answered 403. The broker then reads in its own install namespace with
+        fixed argvs (upgrade_readiness_watch_answer): a version table only for
+        a project the derivation names (403 otherwise). A failed derivation or
+        cluster-list read is a 502 with a plain text, never a command's
+        output, except the project's own disabled-API refusal, a 200 with no
+        clusters (#10654); one location's failed server-config read is an error
+        in that location of a 200. Each exit writes the route's audit record
+        (`_log_helper_read`).
+        """
+        audit = functools.partial(
+            self._log_helper_read, UPGRADE_READINESS_WATCH_AUDIT_TOOL, UPGRADE_READINESS_WATCH_AUDIT_SUBCOMMANDS,
+        )
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_upgrade_readiness_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused an upgrade-readiness watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_UPGRADE_READINESS_WATCH_ROUTE)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_UPGRADE_READINESS_WATCH_ROUTE,
+                    "message": "These reads are the upgrade-readiness watch script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        route, project = upgrade_readiness_watch_route(self.path) or ("", None)
+        ns = os.environ.get(PLATFORM_NAMESPACE_ENV, "").strip()
+        executor = getattr(self, "executor", None)
+        if not SA_ROLE_WATCH_OBJECT_NAME_RE.fullmatch(ns) or executor is None:
+            audit(audit_report_audit_status(HTTPStatus.SERVICE_UNAVAILABLE))
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": SA_ROLE_WATCH_NO_NAMESPACE})
+            return
+        caller = getattr(self, "connection", None)
+        read = upgrade_readiness_watch_reader(lambda argv, bound: executor.execute_helper_read(argv, bound, caller=caller), ns)
+        try:
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                body = upgrade_readiness_watch_answer(route, project, ns, read)
+        except UpgradeReadinessWatchProjectRefused:
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_UPGRADE_READINESS_WATCH_PROJECT)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_UPGRADE_READINESS_WATCH_PROJECT,
+                    "message": UPGRADE_READINESS_WATCH_PROJECT_REFUSED,
+                },
+            )
+            return
+        except (CallerHungUp, HelperReadAbandoned):
+            # The caller hung up mid-read: no one reads an answer, and a 502
+            # here would count a broker failure that didn't happen.
+            audit(AUDIT_STATUS_ABANDONED)
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("an upgrade-readiness watch read %s: %s", _busy_phrase(exc), exc)
+            audit(AUDIT_STATUS_BUSY)
+            self._busy(exc)
+            return
+        # A 502 is counted once, by log_request (BROKER_FAILURE_STATUS_CODES).
+        except HelperReadFailed as exc:
+            LOGGER.warning("an upgrade-readiness watch read failed path=%s reason=%s", _sanitize_for_logging(self.path), exc)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("an upgrade-readiness watch read failed path=%s type=%s", _sanitize_for_logging(self.path), type(exc).__name__)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": SA_ROLE_WATCH_READ_FAILED})
+            return
+        audit(audit_report_audit_status(HTTPStatus.OK))
+        self._json(HTTPStatus.OK, body)
+
+    def _handle_listing_none_watch(self) -> None:
+        """Answer the listing-none watch's read (#5622): the proposal listing's none side.
+
+        As _handle_sa_role_watch: after authentication, the role table (the
+        profile role alone), the task gate, the drain and the exec pod, the
+        caller must hold a report credential that
+        report_listing_none_watch_permits admits for this request, or is
+        answered 403. The broker then reads its kept listing from memory
+        (vcs_broker.VcsBroker.proposal_listing, no forge call) and answers it
+        cut by listing_none_watch_view. The listing's own refusal (off, or not
+        kept) is answered with its status, message and code, and its detail,
+        so the script tells "off" from "not kept" as the sweep does. Each exit
+        writes the route's audit record (`_log_helper_read`).
+        """
+        audit = functools.partial(self._log_helper_read, LISTING_NONE_WATCH_AUDIT_TOOL, LISTING_NONE_WATCH_AUDIT_SUBCOMMANDS)
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        if task is None or not getattr(task, "report_only", False) or not report_listing_none_watch_permits(task, self.command, self.path):
+            LOGGER.warning(
+                "refused a listing-none watch read method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            audit(audit_report_audit_status(HTTPStatus.FORBIDDEN), rule=RULE_LISTING_NONE_WATCH_ROUTE)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_LISTING_NONE_WATCH_ROUTE,
+                    "message": "This read is the listing-none watch script's, on a report credential of the helpers profile.",
+                },
+            )
+            return
+        broker = getattr(self, "vcs", None)
+        if broker is None:
+            audit(audit_report_audit_status(HTTPStatus.SERVICE_UNAVAILABLE))
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": LISTING_NONE_WATCH_NO_LISTING})
+            return
+        try:
+            # The proposal-listing verb's own admission: one session and one
+            # request slot of the profile role, so a caller can't hold the
+            # listing's lock in a loop.
+            with self._session_slot(CALLER_ROLE_PROFILE), self._request_slot(admission_class(CALLER_ROLE_PROFILE)):
+                answer = broker.proposal_listing({})
+        except CallerHungUp:
+            # The caller hung up while queued for a slot: no one reads an
+            # answer, and a 502 here would count a broker failure that didn't happen.
+            audit(AUDIT_STATUS_ABANDONED)
+            return
+        except CommandSlotUnavailable as exc:
+            LOGGER.warning("a listing-none watch read %s: %s", _busy_phrase(exc), exc)
+            audit(AUDIT_STATUS_BUSY)
+            self._busy(exc)
+            return
+        except providers.WorkspaceError as refused:
+            fields = getattr(refused, "fields", None) or {}
+            body: dict[str, Any] = {"error": str(refused)}
+            for key in ("code", "detail"):
+                if isinstance(fields.get(key), str):
+                    body[key] = fields[key]
+            # The listing was not read, whatever status its refusal carries.
+            audit(AUDIT_STATUS_FAILED)
+            self._json(getattr(refused, "status", HTTPStatus.SERVICE_UNAVAILABLE), body)
+            return
+        except Exception as exc:  # noqa: BLE001 - no failure's own text reaches the caller
+            LOGGER.warning("a listing-none watch read failed type=%s", type(exc).__name__)
+            audit(audit_report_audit_status(HTTPStatus.BAD_GATEWAY))
+            self._json(HTTPStatus.BAD_GATEWAY, {"error": LISTING_NONE_WATCH_READ_FAILED})
+            return
+        audit(audit_report_audit_status(HTTPStatus.OK))
+        self._json(HTTPStatus.OK, listing_none_watch_view(answer))
+
+    def _log_eod_report_read(self, status: int, outcome: str, rule: str | None = None) -> None:
+        # The method, the path, the caller and the status, never the token or a
+        # body, with the route's tool-execution audit record (`_task_audit`).
+        LOGGER.info(
+            EOD_REPORT_READ_LOG,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(self.path),
+            _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            int(status),
+            outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), EOD_REPORT_AUDIT_TOOL,
+                EOD_REPORT_AUDIT_SUBCOMMAND, rule=rule,
+            ),
+        )
+
+    def _handle_eod_report(self) -> None:
+        """Answer the weekday recap helper's events read (#10605), relayed to the findings listener.
+
+        After authentication, the role table (the profile role alone), the
+        task gate, the drain and the exec pod. The caller must hold a report
+        credential that report_eod_report_permits admits for this request;
+        anyone else, a profile task with a target or no credential included,
+        and any other method, path or query, is answered 403 and nothing is
+        relayed. The relay must be configured (else 503). The listener's
+        status and body come back, the body redacted as a findings read's is;
+        a listener that fails or times out is the broker's own 502 or 504,
+        with nothing of its answer.
+        """
+        principal = self.principal
+        task = principal.task if principal is not None else None
+        target = eod_report_target(self.path)
+        if task is None or not getattr(task, "report_only", False) or not report_eod_report_permits(task, self.command, self.path) or target is None:
+            self._log_eod_report_read(HTTPStatus.FORBIDDEN, RULE_EOD_REPORT_ROUTE, rule=RULE_EOD_REPORT_ROUTE)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": RULE_EOD_REPORT_ROUTE,
+                    "message": EOD_REPORT_REFUSED_MESSAGE,
+                },
+            )
+            return
+        relay = getattr(self, "findings_relay", None)
+        try:
+            if relay is None:
+                raise FindingsRelayNotConfigured("no address of the listener")
+            status, payload = relay.read(target)
+        except FindingsRelayNotConfigured as exc:
+            LOGGER.warning(FINDINGS_RELAY_NOT_CONFIGURED_LOG, exc)
+            self._log_eod_report_read(HTTPStatus.SERVICE_UNAVAILABLE, FINDINGS_OUTCOME_NOT_CONFIGURED)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": FINDINGS_LISTENER_UNCONFIGURED_MESSAGE, "code": FINDINGS_LISTENER_UNCONFIGURED_CODE},
+            )
+            return
+        except FindingsRelayTimeout as exc:
+            LOGGER.warning(FINDINGS_LISTENER_TIMED_OUT_LOG, exc)
+            self._log_eod_report_read(HTTPStatus.GATEWAY_TIMEOUT, FINDINGS_OUTCOME_TIMED_OUT)
+            self._json(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                {"error": FINDINGS_LISTENER_TIMEOUT_MESSAGE, "code": FINDINGS_LISTENER_TIMEOUT_CODE},
+            )
+            return
+        except FindingsRelayFault as exc:
+            LOGGER.warning(FINDINGS_LISTENER_FAILED_LOG, exc)
+            self._log_eod_report_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_FAILED)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        try:
+            # A ledger row's message is text an event carried: the same
+            # redaction as a findings read.
+            payload, redacted = redact_reply_body(payload, principal.role, REDACTED_REPORT_READ_ROLES)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            # The type alone: the message can carry text of a row.
+            LOGGER.warning(FINDINGS_READ_UNREADABLE_LOG, type(exc).__name__)
+            self._log_eod_report_read(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_UNREADABLE)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        if redacted:
+            LOGGER.info(FINDINGS_READ_REDACTED_LOG, redacted)
+        self._log_eod_report_read(status, FINDINGS_OUTCOME_RELAYED)
+        self._write_audit_report_answer(status, payload)
 
     def _serve_audit_report_write(self) -> None:
         """PUT and DELETE: the audit-report store's writes, and nothing else (#5619).
@@ -22505,7 +25388,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # A state or report record (#5619) is relayed unstamped too: the
             # run's own task writes its own, and the shell the seed's.
             if rule is None and method == "PUT" and report_route_kind(path) in REPORT_RUN_RECORD_PREFIXES:
-                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1])
+                rule = report_run_record_permitted(role, task, report_route_kind(path), segments[-1], segments[3])
             if rule is None and method == "PUT" and report_route_kind(path) == REPORT_ROUTE_RUN:
                 writer = report_writer_for(role, task, segments[3])
                 if writer is None:
@@ -22867,7 +25750,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         principal = self.principal
         role = getattr(principal, "role", None)
         task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
-        rule = findings_read_permitted(role, task, self.findings_read_profiles)
+        rule = findings_read_permitted(role, task, self.findings_read_pairs)
         if rule is not None:
             self._log_findings_read(HTTPStatus.FORBIDDEN, rule, rule=rule)
             self._json(
@@ -22935,6 +25818,141 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._log_findings_read(status, FINDINGS_OUTCOME_RELAYED)
         self._write_audit_report_answer(status, payload)
 
+    def _log_findings_write(self, status: int, outcome: str, rule: str | None = None) -> None:
+        # The method, the path, the caller and the status: never the token or a body.
+        # The line is the route's tool-execution audit record, as a read's is.
+        verb = findings_write_verb(self.command, self.path)
+        LOGGER.info(
+            FINDINGS_WRITE_LOG,
+            _sanitize_for_logging(self.command),
+            _sanitize_for_logging(self.path),
+            _sanitize_for_logging(self.principal.describe() if self.principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            int(status),
+            outcome,
+            extra=self._task_audit(
+                audit_report_audit_status(int(status)), str(uuid.uuid4()), FINDINGS_AUDIT_TOOL,
+                verb if verb is not None else LABEL_OTHER, rule=rule,
+            ),
+        )
+
+    def _refuse_findings_write(self, status: HTTPStatus, rule: str, body_read: bool) -> None:
+        """Answer a findings write that is not relayed, with its rule; nothing reaches the listener."""
+        if not body_read:
+            # The body was not read, so the connection cannot carry another request.
+            self.close_connection = True
+        self._log_findings_write(status, rule, rule=rule)
+        self._json(
+            status,
+            {
+                "status": API_RELAY_REFUSED_STATUS,
+                "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                "rule": rule,
+                "message": FINDINGS_WRITE_REFUSED_MESSAGE,
+            },
+        )
+
+    def _read_findings_write_body(self) -> bytes | None:
+        """A findings write's body, whole and within FINDINGS_WRITE_BODY_MAX_BYTES, or None once answered.
+
+        No Content-Length is an empty body. A chunked body, two lengths or a
+        length that is no number is refused, as is a body that ends early.
+        """
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") or len(set(lengths)) > 1 or (
+            lengths and not re.fullmatch(r"[0-9]{1,10}", lengths[0].strip())
+        ):
+            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_BODY, body_read=False)
+            return None
+        length = int(lengths[0]) if lengths else 0
+        if length > FINDINGS_WRITE_BODY_MAX_BYTES:
+            self._refuse_findings_write(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, RULE_FINDINGS_WRITE_BODY, body_read=False)
+            return None
+        if not length:
+            return b""
+        try:
+            raw = self.rfile.read(length)
+        except OSError:
+            raw = b""
+        if len(raw) != length:
+            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_BODY, body_read=False)
+            return None
+        return raw
+
+    def _handle_findings_write(self) -> None:
+        """Decide one findings write and relay it to the listener.
+
+        After authentication, the role table, the gate of the task
+        credential, the drain and the exec pod. In order: the path part must
+        be one of FINDINGS_WRITE_ROUTES whole (else 404, as an unknown route);
+        the caller must pass findings_write_permitted (else 403 with the
+        rule); the request must have no query (else 400); the body must be
+        within the cap (else 413) and pass findings_write_body (else 400 for
+        its form, 403 for a publisher that is not the row's); the relay must
+        be configured (else 503). Only then is anything sent to the listener:
+        the body the broker built, or none. The answer is the listener's
+        status alone, with an empty body.
+        """
+        verb = findings_write_verb(self.command, self.path)
+        if verb is None:
+            self.close_connection = True
+            self._log_findings_write(HTTPStatus.NOT_FOUND, FINDINGS_OUTCOME_NO_ROUTE, rule=RULE_FINDINGS_WRITE_ROUTE)
+            self._json(HTTPStatus.NOT_FOUND, {"status": "not_found"})
+            return
+        principal = self.principal
+        role = getattr(principal, "role", None)
+        task = getattr(principal, "task", None) if role == CALLER_ROLE_PROFILE else None
+        streams = self.findings_write_streams
+        rule = findings_write_permitted(role, task, self.findings_read_pairs, streams, verb)
+        if rule is not None:
+            self._refuse_findings_write(HTTPStatus.FORBIDDEN, rule, body_read=False)
+            return
+        # findings_write_permitted found the row of the trigger's stream.
+        row = streams[task.trigger.stream]
+        target, separator, _ = self.path.partition("?")
+        if separator:
+            self._refuse_findings_write(HTTPStatus.BAD_REQUEST, RULE_FINDINGS_WRITE_QUERY, body_read=False)
+            return
+        raw = self._read_findings_write_body()
+        if raw is None:
+            return
+        body, rule = findings_write_body(verb, raw, row)
+        if rule is not None:
+            status = HTTPStatus.FORBIDDEN if rule == RULE_FINDINGS_WRITE_PUBLISHER else HTTPStatus.BAD_REQUEST
+            self._refuse_findings_write(status, rule, body_read=True)
+            return
+        relay = self.findings_relay
+        try:
+            if relay is None:
+                raise FindingsRelayNotConfigured("no address of the listener")
+            status = relay.write(target, body)
+        except FindingsRelayNotConfigured as exc:
+            LOGGER.warning(FINDINGS_RELAY_NOT_CONFIGURED_LOG, exc)
+            self._log_findings_write(HTTPStatus.SERVICE_UNAVAILABLE, FINDINGS_OUTCOME_NOT_CONFIGURED)
+            self._json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"error": FINDINGS_LISTENER_UNCONFIGURED_MESSAGE, "code": FINDINGS_LISTENER_UNCONFIGURED_CODE},
+            )
+            return
+        except FindingsRelayTimeout as exc:
+            LOGGER.warning(FINDINGS_LISTENER_TIMED_OUT_LOG, exc)
+            self._log_findings_write(HTTPStatus.GATEWAY_TIMEOUT, FINDINGS_OUTCOME_TIMED_OUT)
+            self._json(
+                HTTPStatus.GATEWAY_TIMEOUT,
+                {"error": FINDINGS_LISTENER_TIMEOUT_MESSAGE, "code": FINDINGS_LISTENER_TIMEOUT_CODE},
+            )
+            return
+        except FindingsRelayFault as exc:
+            LOGGER.warning(FINDINGS_LISTENER_FAILED_LOG, exc)
+            self._log_findings_write(HTTPStatus.BAD_GATEWAY, FINDINGS_OUTCOME_FAILED)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": FINDINGS_LISTENER_FAILED_MESSAGE, "code": FINDINGS_LISTENER_FAILED_CODE},
+            )
+            return
+        self._log_findings_write(status, FINDINGS_OUTCOME_RELAYED)
+        # The status alone, with no body: nothing of the listener's answer is passed on.
+        self._write_audit_report_answer(status, b"")
+
     def do_POST(self) -> None:  # noqa: N802
         principal = self._authenticated()
         if principal is None:
@@ -22952,6 +25970,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         if schedule_tool.is_route(self.path):
             self._handle_schedule_tool()
+            return
+        if is_findings_path(self.path):
+            self._handle_findings_write()
             return
         if self.path.startswith(mcp_policy.MCP_RELAY_PREFIX):
             self._handle_mcp_relay()
@@ -23213,6 +26234,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # A profile task whose tier has its own permissions runs no kubectl here:
+        # only kube-proxy can hold its requests to them (tier_permissions). The
+        # worker's routed kubectl never reaches this route.
+        if principal.role == CALLER_ROLE_PROFILE and argv[0] == "kubectl":
+            tier_decision = self.tier_permissions.decide(principal.task.tier if principal.task is not None else None)
+            if tier_decision.refused:
+                LOGGER.warning(
+                    "command blocked request_id=%s rule=%s principal=%s",
+                    request_id,
+                    RULE_TIER_PERMISSIONS,
+                    principal_label,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_TIER_PERMISSIONS),
+                )
+                count(TOOL_STATUS_BLOCKED)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": "blocked",
+                        "code": "SECURITY_POLICY_BLOCKED",
+                        "rule": RULE_TIER_PERMISSIONS,
+                        "message": tier_decision.message,
+                    },
+                )
+                return
         refused_flag = session_kubectl_flag_refusal(principal.role, argv)
         if refused_flag is not None:
             # A profile caller's write the flag rule refused is refused outright:
@@ -23316,6 +26361,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 argv = withhold_own_logs(argv, principal.workload, os.environ)
                 confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)
             except task_confinement.ConfinementRefusal as exc:
+                refusal_flag = exc.flag if exc.flag is not None else LABEL_OTHER
                 # A local-only-shaped command the read-only policy refused is
                 # asked of the credential denylist first, as every other
                 # command is asked before the read-only gate below, so
@@ -23323,6 +26369,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 # kubernetes.token-disclosure rather than kubernetes.read-only.
                 denied = self.policy.blocked_by(exc.policy_argv) if exc.policy_argv is not None else None
                 if denied is not None:
+                    self.metrics.record_confinement(
+                        tool_label, subcommand_label, CONFINEMENT_REFUSED_DENYLIST, refusal_flag
+                    )
                     LOGGER.warning(
                         "command blocked request_id=%s rule=%s", request_id, denied.rule_id,
                         extra=audit(AUDIT_STATUS_BLOCKED, rule=denied.rule_id),
@@ -23338,6 +26387,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         },
                     )
                     return
+                self.metrics.record_confinement(tool_label, subcommand_label, CONFINEMENT_REFUSED, refusal_flag)
                 LOGGER.warning(
                     "command outside the task's target request_id=%s principal=%s rule=%s reason=%s",
                     request_id,
@@ -23361,6 +26411,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     },
                 )
                 return
+            self.metrics.record_confinement(
+                tool_label,
+                subcommand_label,
+                CONFINEMENT_ADMITTED_LOCAL if confined.isolated else CONFINEMENT_ADMITTED,
+                CONFINEMENT_FLAG_NONE,
+            )
             argv, kubeconfig_context = confined.argv, confined.kubeconfig_context
             # A task whose target the install excludes is refused outright,
             # metadata reads included: the gateway should never have granted it.
@@ -23959,6 +27015,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return None
+        except ApiRelayProxyTLSInspectionError as exc:
+            LOGGER.warning(
+                "%s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                label,
+                request_id,
+                host,
+                exc,
+                extra=failed,
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
+            )
+            return None
         except (OSError, http.client.HTTPException) as exc:
             LOGGER.warning(
                 "%s upstream unreachable request_id=%s host=%s type=%s",
@@ -24114,6 +27184,34 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # While the install excludes a cluster, a profile caller's timeSeries
+        # read is forwarded as the query monitoring_exclusion rebuilt, never
+        # the caller's bytes (#10271).
+        anchored_query: str | None = None
+        if getattr(principal, "role", "") == CALLER_ROLE_PROFILE and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE:
+            target_now = principal.task_target
+            try:
+                if self.exclusions.log_exclusion_clause() is not None:
+                    anchored_query = monitoring_exclusion.rebuilt_query(
+                        parts.query, target_now.project, target_now.location, target_now.cluster,
+                    )
+            except (scope_exclude.ExcludedCluster, monitoring_exclusion.Unanchored) as exc:
+                refused_rule = exc.rule if isinstance(exc, scope_exclude.ExcludedCluster) else RULE_PROFILE_MONITORING_UNANCHORED
+                LOGGER.warning(
+                    API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": refused_rule,
+                        "message": str(exc) if isinstance(exc, scope_exclude.ExcludedCluster)
+                        else f"{PROFILE_API_RELAY_UNANCHORED}: {exc}",
+                    },
+                )
+                return
         if resource:
             # Before the upstream call, so each verdict of this request follows a
             # line that names what the body reads: a read that fails after the
@@ -24155,7 +27253,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization("api", request_id, audit)
         if authorization is None:
             return
-        query = strip_credential_query_keys(parts.query)
+        query = anchored_query if anchored_query is not None else strip_credential_query_keys(parts.query)
         enforced_fields = api_policy.upstream_fields(decision.rule_id)
         if enforced_fields is not None:
             query = with_enforced_fields_query(query, enforced_fields)
@@ -24299,6 +27397,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, lambda _status: None)
                     return
+        # A profile caller's answer is held to the scope and hold files as they
+        # are now, and while the install excludes a cluster a timeSeries answer
+        # keeps only the series of the task's target (profile_answer_refusal,
+        # monitoring_exclusion.filtered_answer, #10271).
+        filter_target, answer_refusal = profile_answer_refusal(principal, decision.rule_id, self.exclusions)
+        if (answer_refusal is None and filter_target is not None and anchored_query is None
+                and decision.rule_id == monitoring_exclusion.TIMESERIES_RULE):
+            # An exclusion that appeared during the read: the query went up
+            # unanchored, so its series can't be attributed by the answer alone.
+            answer_refusal = (RULE_PROFILE_MONITORING_UNANCHORED, PROFILE_API_RELAY_UNANCHORED)
+        if answer_refusal is not None:
+            refused_rule, refused_message = answer_refusal
+            LOGGER.warning(
+                API_RELAY_PROFILE_REFUSED_LOG, request_id, refused_rule,
+                extra=audit(AUDIT_STATUS_BLOCKED, rule=refused_rule, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": refused_rule,
+                    "message": refused_message,
+                },
+            )
+            return
+        if filter_target is not None and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES:
+            filtered = (
+                monitoring_exclusion.filtered_descriptors(upstream.body)
+                if decision.rule_id == monitoring_exclusion.METRIC_DESCRIPTORS_RULE
+                else monitoring_exclusion.filtered_answer(
+                    upstream.body, filter_target.project, filter_target.location, filter_target.cluster,
+                )
+            )
+            if filtered is None:
+                LOGGER.warning(
+                    "api response unprojectable request_id=%s host=%s rule=%s status=%d",
+                    request_id,
+                    host,
+                    decision.rule_id,
+                    upstream.status,
+                    extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+                )
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "error": "the upstream answer was not the shape this route relays",
+                        "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                    },
+                )
+                return
+            upstream = replace(upstream, body=filtered)
         # For a caller of REDACTED_OUTPUT_ROLES the answer goes through
         # `redact_reply_body`, as the MCP relay's reply does; each other role
         # gets the bytes as they came. After the projection and the listing
@@ -24455,6 +27605,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         else {}
                     ),
                 )
+            except ApiRelayProxyTLSInspectionError:
+                raise
             except ApiRelayConnectTimeout as exc:
                 raise billing_export.UpstreamFailure(type(exc).__name__) from exc
             except TimeoutError as exc:
@@ -24468,10 +27620,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 parsed = None
             return billing_export.Response(upstream.status, parsed, upstream.over_cap)
 
-        if rule_id == api_policy.BILLING_QUERY_RULE:
-            finish(runner.run_query(json.loads(checked_body), call))
-        else:
-            finish(runner.read_results(segments[-1], results_query, call))
+        try:
+            if rule_id == api_policy.BILLING_QUERY_RULE:
+                finish(runner.run_query(json.loads(checked_body), call))
+            else:
+                finish(runner.read_results(segments[-1], results_query, call))
+        except ApiRelayProxyTLSInspectionError as exc:
+            refused(HTTPStatus.BAD_GATEWAY, API_RELAY_TLS_VERIFY_FAILED_CODE, str(exc))
 
     def _api_relay_body(
         self, request_id: str, rule_id: str, audit: Callable[..., dict[str, Any]]
@@ -24641,20 +27796,23 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         profile worker gets what it got before the route existed
         (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
         one), and a session caller, refused by its role before, gets
-        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
-        and every call of the tool or its alias with
-        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
-        AgentSchedule and calls nothing: no Kubernetes API, no relay, no
-        executor. ``principal.schedule_claims`` holds the verified requester
-        and interactive when the caller's credential carried them; nothing
-        here acts on them yet, and the answer is the same without them.
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list
+        itself, and relays a call of the tool or its alias to the gateway
+        (_relay_schedule_call) when ``principal.schedule_claims`` says a
+        person's own turn on a claims-only credential. A call from a turn
+        whose credential names a cluster gets schedule_tool.targeted; any
+        other call, or one the relay can't answer, gets
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. It reads no AgentSchedule
+        itself and calls no Kubernetes API and no executor.
 
         Each answer writes one line, and the line carries the tool-execution
         audit mapping with the caller's task keys (`_task_audit`), under
         SCHEDULE_AUDIT_TOOL and `schedule_audit_subcommand`: rejected for a
         length the route does not take, blocked with the rule for a refusal
-        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off),
-        completed for each other answer.
+        (SCHEDULE_AUDIT_REFUSAL_RULES, and each answer with the tool off:
+        a targeted credential refused here and a call the relay left
+        unanswered among them), completed for each other answer, the
+        gateway's relayed answer included.
         """
         request_id = str(uuid.uuid4())
         principal = self.principal
@@ -24703,6 +27861,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             return
         rule, reply = schedule_tool.reply(message)
+        relayed = self._relay_schedule_call(principal, message)
+        if relayed is not None:
+            rule, reply = relayed
         LOGGER.info(
             "schedule request_id=%s principal=%s rule=%s",
             request_id,
@@ -24729,13 +27890,60 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         self._json(HTTPStatus.OK, reply)
 
+    def _relay_schedule_call(
+        self, principal: Principal | None, message: Any
+    ) -> tuple[str, dict[str, Any]] | None:
+        """The audit rule and tool result for a call this route answers by relay, or None to answer as before.
+
+        The rule says who answered: schedule_tool.RULE_RELAYED for the
+        gateway's answer, schedule_tool.RULE_TARGETED for a targeted
+        credential refused here, schedule_tool.RULE_MALFORMED for a call
+        whose arguments the relay refused as malformed or the broker couldn't
+        encode, and schedule_tool.RULE_UNANSWERED when the relay gave no
+        answer.
+
+        A call is relayed only when it's a `tools/call` of the tool with a
+        valid action, and the caller's credential verified on this route as a
+        person's own turn on a claims-only credential: schedule claims with
+        interactive true and a requester, and no task target (a targeted
+        credential gets schedule_tool.targeted, not relayed). Then the credential, as the caller sent it, the calling
+        pod and the call go to the gateway through the relay, and the gateway
+        verifies the credential again and decides. No answer from the relay
+        (none running, a timeout, a refusal) is SCHEDULE_NOT_AVAILABLE, as
+        before: the route fails closed.
+        """
+        call = schedule_tool.call_arguments(message)
+        if call is None or principal is None:
+            return None
+        claims = principal.schedule_claims
+        if claims is None or claims.interactive is not True or claims.requester is None or not principal.pod:
+            return None
+        if principal.task is not None or principal.task_namespace is not None:
+            # A targeted credential (a turn that names a cluster): the gateway
+            # serves claims-only credentials alone, so say so here rather than
+            # send the credential over the bus to be refused.
+            return schedule_tool.RULE_TARGETED, schedule_tool.targeted(message.get("id"))
+        values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
+        if len(values) != 1:
+            return None
+        action, arguments = call
+        answer = relay_schedule_call(
+            self.schedule_relay_socket, principal.pod, values[0], action, arguments, SCHEDULE_RELAY_TIMEOUT_SECONDS
+        )
+        if answer is SCHEDULE_RELAY_MALFORMED:
+            return schedule_tool.RULE_MALFORMED, schedule_tool.malformed(message.get("id"))
+        if not isinstance(answer, dict):
+            return schedule_tool.RULE_UNANSWERED, schedule_tool.not_available(message.get("id"))
+        return schedule_tool.RULE_RELAYED, schedule_tool.answer(message.get("id"), answer)
+
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.
 
         The agent's `mcp-remote` children point here instead of at Google, so
         every `mcp__gke__*` call reaches the upstream on the broker's
         credential, after `mcp_policy` has read it. In order: the body, bounded
-        by `max_request_bytes`; the decision; for a refusal, a reply the model
+        by `max_request_bytes`, with a 400 for one that is shorter than its
+        Content-Length; the decision; for a refusal, a reply the model
         can read; otherwise the upstream POST of the broker's re-serialisation
         of the message, and the passthrough of status and body, with
         `tools/list` cut down to the table. Two audit lines per request, as the
@@ -24808,6 +28016,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 extra=audit(AUDIT_STATUS_ABANDONED),
             )
             raise
+        if len(raw) < content_length:
+            # The read ended before the announced length. The bytes that
+            # arrived are not parsed.
+            LOGGER.warning(
+                "mcp rejected request_id=%s reason=body", request_id,
+                extra=audit(AUDIT_STATUS_REJECTED),
+            )
+            self._json(HTTPStatus.BAD_REQUEST, {"error": MCP_RELAY_BODY_NOT_ARRIVED})
+            return
         message = mcp_policy.parse(raw)
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
@@ -25036,7 +28253,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.wfile.write(reply_body)
 
     def _handle_watcher_gcp(self) -> None:
-        """`/v1/watcher/gcp/<host>/<path>`: one GKE or Pub/Sub call for the watchers.
+        """`/v1/watcher/gcp/<host>/<path>`: one GKE, Pub/Sub or Cloud Monitoring call for the watchers.
 
         The k8s-event-watcher and the drift-detector used to make these calls on
         the gateway pod's own Workload Identity. `watcher_policy.evaluate_gcp`
@@ -25046,12 +28263,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._relay_google_call(
             "watcher gcp",
             watcher_policy.WATCHER_GCP_PREFIX,
-            lambda host, path, body: watcher_policy.evaluate_gcp(
+            lambda host, path, body, query: watcher_policy.evaluate_gcp(
                 self.command,
                 host,
                 path,
                 body,
                 self.watcher_subscription,
+                query=query,
                 universe_domain=self._active_universe_domain(),
             ),
         )
@@ -25068,7 +28286,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._relay_google_call(
             "platform pubsub",
             watcher_policy.PLATFORM_PUBSUB_PREFIX,
-            lambda host, path, body: watcher_policy.evaluate_pubsub(
+            lambda host, path, body, _query: watcher_policy.evaluate_pubsub(
                 self.command,
                 host,
                 path,
@@ -25079,11 +28297,59 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             family="platform Pub/Sub relay",
         )
 
+    def _refuse_watcher_monitoring_scope(
+        self,
+        label: str,
+        request_id: str,
+        monitoring_query: watcher_policy.MonitoringTimeSeriesQuery,
+    ) -> bool:
+        """Enforce project exclusions, `spec.hold.all`, Stage 2 cluster exclusions/holds,
+        and scope/hold file readability; returns True after answering 403 on refusal.
+        """
+        try:
+            self.exclusions.check_project(
+                monitoring_query.project,
+                os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+            )
+            if monitoring_query.stage == watcher_policy.MONITORING_STAGE_FAILED_PROVISIONING:
+                self.exclusions.check(
+                    monitoring_query.project,
+                    monitoring_query.location or "",
+                    monitoring_query.clusters[0],
+                    include_holds=True,
+                )
+        except scope_exclude.ExcludedCluster as exc:
+            LOGGER.warning(WATCHER_GCP_SCOPE_REFUSAL_LOG, label, request_id, exc.rule)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": AUDIT_STATUS_BLOCKED,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": exc.rule,
+                    "message": str(exc),
+                },
+            )
+            return True
+        return False
+
+    def _is_excluded_or_held_cluster(self, project: str, location: str, cluster: str) -> bool:
+        """Whether the install excludes or holds this cluster, for Monitoring response filtering.
+
+        Unreadable `scope.json` or `hold.json` errors propagate fail-closed.
+        """
+        try:
+            self.exclusions.check(project, location, cluster, include_holds=True)
+        except scope_exclude.ExcludedCluster as exc:
+            if exc.rule in WATCHER_UNREADABLE_SCOPE_RULES:
+                raise
+            return True
+        return False
+
     def _relay_google_call(
         self,
         label: str,
         prefix: str,
-        decide: Callable[[str, str, bytes], command_policy.Decision],
+        decide: Callable[[str, str, bytes, str], command_policy.Decision],
         family: str = "watcher relay",
     ) -> None:
         """Forward one `<prefix><host>/<path>` Google call that `decide` allows.
@@ -25127,11 +28393,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 self._json(HTTPStatus.BAD_REQUEST, {"error": WATCHER_GCP_BODY_NOT_ARRIVED})
                 return
         # The Cloud API relay's own checks on the query too: its shape and its
-        # length cap, before the key check below narrows it to two keys.
+        # length cap, before the key check below narrows non-Monitoring routes
+        # to alt and prettyPrint.
         problem = api_relay_target_problem(host, path, parts.query)
-        query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
-        if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
-            problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
+        try:
+            is_watcher_monitoring = (
+                prefix == watcher_policy.WATCHER_GCP_PREFIX
+                and host == watcher_policy.monitoring_host(self._active_universe_domain())
+            )
+        except ValueError:
+            is_watcher_monitoring = False
+        if not is_watcher_monitoring:
+            query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+            if problem is None and not set(query) <= WATCHER_GCP_QUERY_KEYS:
+                problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query keys but alt and prettyPrint")
         if problem is None and KEY_LISTED_QUERY_REFUSED_SEPARATOR in parts.query:
             problem = (API_RELAY_BAD_QUERY, f"the {family} forwards no query with a raw `;`; percent-encode it")
         if problem is not None:
@@ -25139,19 +28414,43 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, code)
             self._json(HTTPStatus.BAD_REQUEST, {"error": reason, "code": code})
             return
-        decision = decide(host, path, body)
+        decision = decide(host, path, body, parts.query)
         if not decision.allowed:
-            LOGGER.warning("%s blocked request_id=%s rule=%s", label, request_id, decision.rule_id)
+            LOGGER.warning(WATCHER_GCP_BLOCKED_LOG, label, request_id, decision.rule_id)
             self._json(
                 HTTPStatus.FORBIDDEN,
                 {
-                    "status": "blocked",
-                    "code": "SECURITY_POLICY_BLOCKED",
+                    "status": AUDIT_STATUS_BLOCKED,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
                     "rule": decision.rule_id,
                     "message": decision.message,
                 },
             )
             return
+        monitoring_query: watcher_policy.MonitoringTimeSeriesQuery | None = None
+        if decision.rule_id == watcher_policy.RULE_GCP_MONITORING_TIMESERIES:
+            monitoring_query = watcher_policy.parse_monitoring_timeseries_request(path, parts.query)
+            if monitoring_query is None:
+                LOGGER.warning(WATCHER_GCP_BLOCKED_LOG, label, request_id, watcher_policy.RULE_GCP_QUERY)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": AUDIT_STATUS_BLOCKED,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": watcher_policy.RULE_GCP_QUERY,
+                        "message": watcher_policy.MONITORING_QUERY_MESSAGE,
+                    },
+                )
+                return
+            if len(monitoring_query.rebuilt_query) > API_RELAY_MAX_QUERY_BYTES:
+                LOGGER.warning("%s rejected request_id=%s code=%s", label, request_id, API_RELAY_BAD_QUERY)
+                self._json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": WATCHER_GCP_REBUILT_QUERY_TOO_LONG, "code": API_RELAY_BAD_QUERY},
+                )
+                return
+            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
+                return
         if self.api_relay is None:
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
@@ -25164,10 +28463,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         query_str = parts.query
         if decision.rule_id == watcher_policy.RULE_GCP_CLUSTER_GET:
             query_str = with_enforced_fields_query(query_str, watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS)
+        elif monitoring_query is not None:
+            query_str = monitoring_query.rebuilt_query
         target = f"/{path}?{query_str}" if query_str else f"/{path}"
         extra: dict[str, Any] = {}
         if self.command == watcher_policy.METHOD_POST:
-            extra = {"body": body, "headers": (("Content-Type", WATCHER_GCP_CONTENT_TYPE),)}
+            extra = {"body": body, "headers": ((WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE),)}
         if host == watcher_policy.pubsub_host(self._active_universe_domain()):
             extra["max_bytes"] = PUBSUB_RELAY_MAX_RESPONSE_BYTES
         upstream = self._relay_fetch(label, request_id, host, target, authorization, **extra)
@@ -25183,7 +28484,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(
                 HTTPStatus.BAD_GATEWAY,
-                {"error": "the upstream answer could not be relayed", "code": "UPSTREAM_UNRELAYABLE"},
+                {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
+            )
+            return
+        if monitoring_query is not None and upstream.content_coding and upstream.body:
+            LOGGER.warning(WATCHER_GCP_UPSTREAM_CODED_LOG, label, request_id, upstream.status)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
             )
             return
         relayed = upstream.body
@@ -25194,10 +28502,58 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 LOGGER.warning("%s unparseable cluster request_id=%s", label, request_id)
                 self._json(
                     HTTPStatus.BAD_GATEWAY,
-                    {"error": "the upstream answer could not be relayed", "code": "UPSTREAM_UNRELAYABLE"},
+                    {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
                 )
                 return
             relayed = projected
+        elif (
+            monitoring_query is not None
+            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES
+        ):
+            # Unlike the profile relay (`monitoring_exclusion.py`), which anchors
+            # a single-cluster task's read to its one target, the event watcher
+            # polls batches of up to 50 clusters per project. Re-check scope and
+            # holds (including when `timeSeries` is absent or empty) and filter
+            # `timeSeries[]` series by series against `path_project`,
+            # `exclude.clusters`, and `spec.hold`.
+            if self._refuse_watcher_monitoring_scope(label, request_id, monitoring_query):
+                return
+            try:
+                filtered = watcher_policy.filter_monitoring_timeseries(
+                    upstream.body,
+                    monitoring_query.project,
+                    self._is_excluded_or_held_cluster,
+                )
+            except scope_exclude.ExcludedCluster as exc:
+                LOGGER.warning(WATCHER_GCP_SCOPE_REFUSAL_LOG, label, request_id, exc.rule)
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": AUDIT_STATUS_BLOCKED,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": exc.rule,
+                        "message": str(exc),
+                    },
+                )
+                return
+            except watcher_policy.MonitoringExecutionErrors:
+                LOGGER.warning(WATCHER_GCP_MONITORING_PARTIAL_LOG, label, request_id)
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {
+                        "error": WATCHER_GCP_MONITORING_PARTIAL_ERROR,
+                        "code": WATCHER_GCP_MONITORING_PARTIAL_CODE,
+                    },
+                )
+                return
+            if filtered is None:
+                LOGGER.warning(WATCHER_GCP_MONITORING_UNPARSEABLE_LOG, label, request_id)
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": WATCHER_K8S_UNRELAYABLE_ERROR, "code": WATCHER_K8S_UNRELAYABLE_CODE},
+                )
+                return
+            relayed = filtered
         LOGGER.info(
             "%s forwarded request_id=%s rule=%s status=%d bytes=%d",
             label,
@@ -25207,8 +28563,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             len(relayed),
         )
         self.send_response(upstream.status)
-        if upstream.content_type:
-            self.send_header("Content-Type", sanitize_header(upstream.content_type))
+        if (
+            monitoring_query is not None
+            and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES
+        ):
+            self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, WATCHER_GCP_CONTENT_TYPE)
+        elif upstream.content_type:
+            self.send_header(WATCHER_GCP_CONTENT_TYPE_HEADER, sanitize_header(upstream.content_type))
         self.send_header("Content-Length", str(len(relayed)))
         self._end_headers()
         self.wfile.write(relayed)
@@ -25284,13 +28645,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _watcher_k8s_connection(self, host: str, ca_pem: str) -> http.client.HTTPConnection:
         """A TLS connection to a fleet control plane; the seam a test points at a fake.
 
-        Verified against the cluster's own CA for an IP endpoint, against the
-        system roots for a DNS endpoint. The connect is bounded like the Cloud
-        API relay's.
+        Verified against the cluster's own CA for an IP endpoint. A DNS
+        endpoint has no cluster CA, and its connection carries the broker's
+        Google token through the proxy, so it takes the Cloud API relay's
+        context: the public roots only, or the bundle of
+        spec.proxy.caBundleRef when spec.proxy.trustCABundleForCloudAPIRelay
+        is set. Never `ssl.create_default_context()` with no argument here: it
+        reads SSL_CERT_FILE, which holds that bundle with the opt-in unset, and
+        a proxy that re-signs TLS could then read the token. The connect is
+        bounded like the Cloud API relay's.
         """
-        context = ssl.create_default_context(cadata=ca_pem) if ca_pem else ssl.create_default_context()
-        return http.client.HTTPSConnection(
-            host, WATCHER_K8S_PORT, timeout=API_RELAY_CONNECT_TIMEOUT_S, context=context
+        if ca_pem:
+            context = ssl.create_default_context(cadata=ca_pem)
+        else:
+            relay = self.api_relay
+            context = relay.tls_context() if relay is not None else _public_roots_ssl_context()
+        return _https_connection_via_proxy(
+            host,
+            WATCHER_K8S_PORT,
+            timeout=API_RELAY_CONNECT_TIMEOUT_S,
+            context=context,
         )
 
     def _handle_watcher_k8s(self) -> None:
@@ -25413,6 +28787,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                # A DNS endpoint (no cluster CA) is on the relay's context, so
+                # a proxy that re-signs TLS gets the relay's clear error. A
+                # pinned cluster CA does not: the opt-in is no remedy for it,
+                # and a rotated CA fails the same way.
+                relay = self.api_relay
+                inspection = (
+                    relay.proxy_tls_inspection_error(connection, host, exc)
+                    if relay is not None and not ca_pem
+                    else None
+                )
+                if inspection is not None:
+                    raise inspection from exc
+                raise
+            # The connect holds the tunnel request to the proxy, whose reads are
+            # bounded one by one and not as a whole. A watch arms no deadline
+            # below, so the time the connect took is checked here for each read.
+            GoogleApiRelay._remaining(deadline)
             sock = connection.sock
             sock.settimeout(
                 WATCHER_WATCH_READ_TIMEOUT_S if watching else GoogleApiRelay._remaining(deadline)
@@ -25589,6 +28981,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         HTTPStatus.GATEWAY_TIMEOUT,
                         {"error": WATCHER_K8S_TIMEOUT_ERROR, "code": WATCHER_K8S_TIMEOUT_CODE},
                     )
+        except ApiRelayProxyTLSInspectionError as exc:
+            # Raised by the connect, so nothing is answered yet and the API
+            # server sent nothing. The text is the broker's own: it names the
+            # host and the field, never the proxy. The cached address is
+            # forgotten as for any failed connect.
+            LOGGER.warning(
+                "watcher k8s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                request_id,
+                host,
+                exc,
+            )
+            key = (target["project"], target["location"], target["cluster"])
+            with self.watcher_endpoints_lock:
+                self.watcher_endpoints.pop(key, None)
+            with contextlib.suppress(OSError):
+                self._json(
+                    HTTPStatus.BAD_GATEWAY,
+                    {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
+                )
         except (OSError, http.client.HTTPException) as exc:
             # Before our status line, an answer, and the cached address is
             # forgotten in case it is what failed: only when the API server's
@@ -25627,18 +29038,22 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         `KUBEAGENTS_DIAL` not `on` the dial is no source and nothing is stored
         (409 DIAL_OFF), so a stale report cannot outlive the switch.
 
-        The chat role, named: ROUTE_ROLES admits a principal with no role
-        everywhere behind the NullAuthenticator on a private socket, and there
-        the sandbox's call would carry no role either. A dial the model could
-        move is no dial, so that caller is refused here.
+        The chat role and the session-kv role, named (SESSION_KV_REPORT_ROLES):
+        ROUTE_ROLES admits a principal with no role everywhere behind the
+        NullAuthenticator on a private socket, and there the sandbox's call
+        would carry no role either. A dial the model could move is no dial, so
+        that caller is refused here.
         """
-        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
+        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:
             LOGGER.warning(
                 "refused a dial report from role=%s", _sanitize_for_logging(getattr(principal, "role", "") or "none")
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
-                {"error": "only the agent pod's chat role may report the dial", "code": "CALLER_ROLE_FORBIDDEN"},
+                {
+                    "error": "only the agent pod's chat role or Session KV's role may report the dial",
+                    "code": "CALLER_ROLE_FORBIDDEN",
+                },
             )
             return
         try:
@@ -25669,17 +29084,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _handle_track_record_post(self, principal: Principal | None) -> None:
         """`POST /v1/track-record` — the agent pod reports per-(repo, kind) clean-merge counts.
 
-        Restricted to `CALLER_ROLE_CHAT`, matching `_handle_dial_post`, so no
-        command in the sandbox can fabricate a fix PR's track record.
+        Restricted to `SESSION_KV_REPORT_ROLES`, matching `_handle_dial_post`,
+        so no command in the sandbox can fabricate a fix PR's track record.
         """
-        if getattr(principal, "role", "") != CALLER_ROLE_CHAT:
+        if getattr(principal, "role", "") not in SESSION_KV_REPORT_ROLES:
             LOGGER.warning(
                 "refused a track-record report from role=%s",
                 _sanitize_for_logging(getattr(principal, "role", "") or "none"),
             )
             self._json(
                 HTTPStatus.FORBIDDEN,
-                {"error": "only the agent pod's chat role may report the track record", "code": "CALLER_ROLE_FORBIDDEN"},
+                {
+                    "error": "only the agent pod's chat role or Session KV's role may report the track record",
+                    "code": "CALLER_ROLE_FORBIDDEN",
+                },
             )
             return
         try:
@@ -25992,6 +29410,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         result[CLAIM_TOKEN_FIELD] = self.claim_tokens.mint(url, repository, number)
 
+    def _forge_job_name(self) -> str:
+        """The normalized forge-budget job name from the request header, or empty."""
+        headers = getattr(self, "headers", None)
+        named = headers.get(forge_budget.JOB_HEADER) if headers is not None else None
+        return forge_budget.job_from_header(named)
+
     def _forge_job(self) -> "contextlib.AbstractContextManager[None]":
         """The block in which this request's forge calls are its named job's.
 
@@ -26001,9 +29425,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         budget = getattr(self.vcs, "forge_budget", None)
         if not isinstance(budget, forge_budget.ForgeBudget):
             return contextlib.nullcontext()
-        headers = getattr(self, "headers", None)
-        named = headers.get(forge_budget.JOB_HEADER) if headers is not None else None
-        return budget.named(forge_budget.job_from_header(named))
+        return budget.named(self._forge_job_name())
 
     def _dispatch_vcs_post(self, verb: str) -> str:
         """Answer one version-control request and return its outcome label.
@@ -26235,6 +29657,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 named, outside = payload.get("repository"), None
                 if role_selected:
                     named, outside = self.vcs.snapshot_source(named)
+                    # The verb reads the role again to choose its credential: it
+                    # holds that read to the roles a role-selected caller is
+                    # admitted for.
+                    route = functools.partial(route, held_to=ROLE_SELECTED_SNAPSHOT_ROLES)
                 elif managed_only:
                     named, outside = self.vcs.snapshot_source(named)
                     if outside is not None:
@@ -26249,6 +29675,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # The verb reads the role again to choose its credential:
                     # it holds that read to the roles this caller is admitted for.
                     route = functools.partial(route, held_to=self._held_snapshot_roles(verb, role))
+                if verb == CLONE_VERB:
+                    # The verb reads the role again to choose its credential:
+                    # it holds that read to the roles this caller is admitted for.
+                    route = functools.partial(route, held_to=self._clone_roles(verb, role))
                 # `proposal-listing` with no repository answers every managed
                 # repository's kept listing from memory: the names are the
                 # broker's own managed list, no repository is resolved and no
@@ -26355,6 +29785,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     raise
                 if role == CALLER_ROLE_PROFILE and verb == PROPOSAL_CREATE_VERB:
                     self._record_task_proposal(principal, result, task_key)
+                if verb == PROPOSAL_LIST_VERB and self._forge_job_name() == forge_budget.JOB_MEMORY_SCAN and isinstance(result, dict):
+                    scanned = result.get(PROPOSALS_RESULT_FIELD)
+                    if isinstance(scanned, list) and scanned:
+                        self.metrics.record_decision_memory_prs_scanned(len(scanned))
                 if mints_claim_token(role, verb):
                     self._mint_claim(result, payload.get("repository"))
                 self._log_profile_write(principal, verb, result, task_key)
@@ -27685,7 +31119,8 @@ def serve(args: argparse.Namespace) -> None:
     # The findings read: no relay on an exec pod, with no address, or with an
     # address of another form; an unset or empty allowlist admits no read.
     CredentialProxyHandler.findings_relay = findings_relay_from_env(role)
-    CredentialProxyHandler.findings_read_profiles = findings_read_profiles_from_env()
+    CredentialProxyHandler.findings_read_pairs = findings_read_pairs_from_env()
+    CredentialProxyHandler.findings_write_streams = findings_write_streams_from_env()
     CredentialProxyHandler.planner_profile = planner_profile_from_env()
     if reachable_off_pod(args) and not CredentialProxyHandler.authenticator.authenticates:
         # A listener the cluster can reach, with no authentication, hands the
@@ -27755,6 +31190,7 @@ def serve(args: argparse.Namespace) -> None:
     executor.bootstrap(os.getenv("CREDENTIAL_PROXY_BOOTSTRAP_COMMAND", ""))
     CredentialProxyHandler.executor = executor
     CredentialProxyHandler.exclusions = executor.exclusions
+    CredentialProxyHandler.tier_permissions = tier_permissions.TierPermissions.from_env()
     CredentialProxyHandler.session_slots = SessionSlots(session_slot_limit_from_env())
     CredentialProxyHandler.profile_slots = SessionSlots(
         profile_slot_limit_from_env(executor.class_cap(CLASS_BACKGROUND)),

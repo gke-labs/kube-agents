@@ -41,7 +41,7 @@ WRAP_LINE = "handler = _kube_count_api_inbound(method, path, handler)"
 HELPER_START = f"# {MARKER}: "
 PLATFORM = "api_server"
 MARKER_HEADERS = ("X-Kube-Agents-Relay", "X-Kube-Agents-Wake-Turn", "X-Kube-Agents-Eval-Run")
-MARKER_VALUES = ("hermes-bridge", "ci-deploy", "1", "run/case/0")
+MARKER_VALUES = ("hermes-bridge", "1", "run/case/0")
 COUNTED = (("POST", "/v1/chat/completions"), ("POST", "/v1/responses"), ("POST", "/v1/runs"))
 UNCOUNTED = (("GET", "/v1/responses/{response_id}"), ("POST", "/api/jobs"), ("GET", "/health"))
 OK_STATUS = 200

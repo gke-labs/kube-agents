@@ -351,7 +351,7 @@ class EveryRunGoesThroughTheDoorTest(unittest.TestCase):
         # The harness reads the token from AGENT_INJECT_TOKEN and the switch from AGENT_TRANSPORT.
         harness = text(_HARNESS)
         self.assertIn('os.environ.get("AGENT_INJECT_TOKEN", "")', harness)
-        self.assertIn('os.environ.get("AGENT_TRANSPORT", TRANSPORT_API)', harness)
+        self.assertIn('os.environ.get("AGENT_TRANSPORT", DEFAULT_TRANSPORT)', harness)
         block = section()
         self.assertIn("export AGENT_INJECT_TOKEN", block)
         self.assertIn('export AGENT_TRANSPORT="${EVAL_INJECT_TRANSPORT}"', block)

@@ -325,11 +325,32 @@ func TestATaskTextFarOverTheCapIsRefusedWithABoundedRead(t *testing.T) {
 	}
 }
 
+// A batch as long as a reader takes, past the widest a writer offers, has
+// every file read and goes to the adapter whole, whose check holds it to the
+// width the turn was offered.
+func TestABatchAtTheReadersMaximumIsReadWhole(t *testing.T) {
+	dir := taskDir(t)
+	path := writeTask(t, dir, "t.task", "a task")
+	entries := make([]string, lib.DelegateBatchReadMax)
+	for i := range entries {
+		entries[i] = `{"addressee":"cluster","text_file":"` + path + `"}`
+	}
+	res, got := callTool(t, `{"tasks":[`+strings.Join(entries, ",")+`]}`, nil)
+	if res["isError"] == true || len(got) != 1 || len(got[0].Tasks) != lib.DelegateBatchReadMax {
+		t.Fatalf("want the batch forwarded whole, got %v and %+v", res, got)
+	}
+	for i, e := range got[0].Tasks {
+		if e.Text != "a task" {
+			t.Fatalf("task %d: text %q, want the file's", i+1, e.Text)
+		}
+	}
+}
+
 // A batch longer than any reader takes reads none of its files.
 func TestABatchOverTheMaximumReadsNoFile(t *testing.T) {
 	dir := taskDir(t)
 	path := writeTask(t, dir, "t.task", "a task")
-	entries := make([]string, lib.DelegateBatchMax+1)
+	entries := make([]string, lib.DelegateBatchReadMax+1)
 	for i := range entries {
 		entries[i] = `{"addressee":"cluster","text_file":"` + path + `"}`
 	}

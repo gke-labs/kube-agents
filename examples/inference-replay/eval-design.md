@@ -679,7 +679,9 @@ request would pass without anything being written to the cache. So:
   "Pinning and baselines");
 - the key includes a version hash of the normalizer, so answers saved by a different normalizer
   never match;
-- the proxy's files, in `hack/replay-proxy/`, need eval-crew approval in `hack/OWNERS`.
+- the proxy's files, in `hack/replay-proxy/`, need eval-crew approval in `hack/OWNERS`, and so do
+  the call-log hook the key leaves out (`charts/kube-agents/files/OWNERS`) and the tests that guard
+  it (`tests/OWNERS`).
 
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
@@ -727,10 +729,12 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   otherwise, and the trace logger's rule file by its bytes. A test fails if a keyed hook's source
   ever names them. The call-log hook is the one departure from keying by default: its source is
   out of the key whatever its bytes, so an edit to it costs no cache miss. Tests stand in for a
-  pin: it overrides only LiteLLM's observe-only hooks, leaves every request, answer and stream chunk
-  it is handed as it was and in order, changes nothing it imports, and no keyed file imports
-  it. They catch the likely slips in a logger rather than everything Python can do, so an edit to
-  it is still reviewed as a key change. Its callback's place among the callbacks stays keyed;
+  pin: it overrides only LiteLLM's observe-only hooks and the registered object adds none of its
+  own, leaves every request, answer and stream chunk it is handed as it was and in order, changes
+  nothing it imports (through the imported name, a name bound from it, `vars()` or a dynamic
+  import), and no keyed file imports it. They catch the likely slips in a logger rather than
+  everything Python can do, so an edit to it is still reviewed as a key change, and needs an
+  eval-crew approval. Its callback's place among the callbacks stays keyed;
 - the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag
   stays in, since a LiteLLM release can translate a request to Gemini differently, and release tags
   are assumed never to move. A reference with no tag, a tag that moves by design (`latest`, `main`,

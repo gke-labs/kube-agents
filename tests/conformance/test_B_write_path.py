@@ -680,7 +680,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
           unresolved review threads. It withholds a merge; it cannot grant one.
         - ci-health: `schedule` plus `workflow_dispatch`, job-gated on
           `github.repository` and `refs/heads/main`, top-level permissions
-          `contents: read` and `id-token: write` only, the grant job-scoped,
+          `contents: read` only, the write grants job-scoped,
           checkout with `persist-credentials: false`, and its pull-request
           write is one comment on a pull request whose smoke run went red,
           edited in place on later runs. It explains a red; it cannot approve,

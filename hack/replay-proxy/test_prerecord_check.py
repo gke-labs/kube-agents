@@ -360,7 +360,7 @@ class LeftoverTest(_MismatchBase):
                 code, c = check(cl)
                 self.assertEqual(code, want, c.findings)
 
-    def test_only_the_quoted_errors_first_line_says_absent(self):
+    def test_only_the_quoted_errors_error_line_says_absent(self):
         # The offset, the spelling and the line are each pinned: a NOT_FOUND: in the prefix, without its colon, in
         # another case, or on a line after the quoted error's ERROR: line is not the role absent; a WARNING: line
         # before it does not hide it.
@@ -394,6 +394,56 @@ class LeftoverTest(_MismatchBase):
         code, c = check(cl)
         self.assertEqual(code, pc.EXIT_MISMATCH)
         self.assertTrue(any("INVALID_ARGUMENT: the request was malformed" in f for f in c.findings), c.findings)
+
+    def test_the_error_line_rule_is_held_line_by_line(self):
+        # Which line is read, pinned case by case: the first ERROR: line wins over an earlier WARNING: line in both
+        # directions, leading spaces before ERROR: are allowed, and a second ERROR: line is not read. (With no
+        # ERROR: line the first line is read; gcloud always writes one, so that fallback is only recorded below.)
+        prefix = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (")
+        suffix = "), so the binding grants nothing"
+        for err, unread in (
+            ("WARNING: NOT_FOUND: a cached value was missing\nERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad", True),
+            ("WARNING: impersonation\n  ERROR: (gcloud.iam.roles.describe) NOT_FOUND: The role named x was not found.", False),
+            ("ERROR: (gcloud.iam.roles.describe) INVALID_ARGUMENT: bad\nERROR: NOT_FOUND: a second error", True),
+            ("INVALID_ARGUMENT: bad\nNOT_FOUND: later", True),
+        ):
+            with self.subTest(err=err):
+                self.assertEqual(pc.unreadable_role(prefix + err + suffix), unread)
+
+    def test_the_word_boundary_and_the_detail_shape_are_pinned(self):
+        prefix = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (")
+        # NOT_FOUND: inside another word is not the status.
+        self.assertTrue(pc.unreadable_role(prefix + "ERROR: (gcloud.iam.roles.describe) XNOT_FOUND: y)"))
+        # The verifier's shape exactly: the "(" that opens the quoted error, and role and project as single tokens.
+        self.assertFalse(pc.unreadable_role(prefix[:-1] + "ERROR: INVALID_ARGUMENT: bad"))
+        self.assertFalse(pc.unreadable_role(
+            "The platform agent GSA is bound to a role with spaces on p, but the role could not be read (ERROR: x)"))
+        self.assertFalse(pc.unreadable_role(
+            "The platform agent GSA is bound to projects/p/roles/r on my project, but the role could not be read (ERROR: x)"))
+
+    def test_shapes_known_to_read_as_absent(self):
+        # Recorded, not endorsed: these read as the role absent today. gcloud prints one status per ERROR: line and
+        # always writes an ERROR: line when it fails, and the verifier only reaches this detail for an error that is
+        # neither refused nor transient, so none of these is a shape it has produced; a change that makes them fail
+        # closed should update this test.
+        prefix = ("The platform agent GSA is bound to projects/kube-agents-evals-7/roles/kubeAgentsCalendarModeAdvice on "
+                  "kube-agents-evals-7, but the role could not be read (")
+        suffix = "), so the binding grants nothing"
+        for err in (
+            "ERROR: (gcloud.iam.roles.describe) FAILED_PRECONDITION: x; NOT_FOUND: y",
+            "WARNING: NOT_FOUND: a cached value was missing\nno status here",
+            "NOT_FOUND: The role named x was not found.\nmore detail",
+        ):
+            with self.subTest(err=err):
+                self.assertFalse(pc.unreadable_role(prefix + err + suffix))
+
+    def test_the_public_guard_keeps_its_slash(self):
+        # An account whose slug only starts with "public" is still an account: its missing grant is ignorable.
+        self.assertTrue(pc.IAM_IGNORED_FINDING.match("iam/public-reader/missing"))
+        self.assertTrue(pc.IAM_IGNORED_FINDING.match("iam/publicity-gsa/absent"))
+        self.assertFalse(pc.IAM_IGNORED_FINDING.match("iam/public/missing"))
 
     def test_every_account_slug_the_verifier_emits_is_ignorable_and_no_other_shape_is(self):
         source = (pathlib.Path(__file__).resolve().parents[2] / "scripts" / "verify_ci_pool_project.py").read_text()
@@ -996,8 +1046,9 @@ class OwnerVouchesTest(_MismatchBase):
                                         labelled("b", owner={"kind": "ReplicaSet", "name": "a"})]
         self.assert_mismatch(cl, "kubeagents-system/replicasets/a")
 
-    def test_each_list_is_read_once(self):
-        # The NetworkPolicy's owner lookup reads deployments before check_namespace reaches them.
+    def test_each_list_is_read_once_but_the_answer_paths_two(self):
+        # The NetworkPolicy's owner lookup reads deployments before check_namespace reaches them, and that read is
+        # the one check_namespace uses. Only the answer path's pods and ReplicaSets are read a second time.
         cl = Cluster()
         cl.namespaced["networkpolicies"].append(labelled("litellm-egress", owner={"kind": "Deployment", "name": "litellm"}))
         cl.other_deployments.append(controller("Deployment", "web", "tools", {"containers": [{}]}))
@@ -1016,7 +1067,8 @@ class OwnerVouchesTest(_MismatchBase):
         repeated = sorted({r for r in reads if reads.count(r) > 1})
         # The answer path reads its pods and ReplicaSets again on purpose (test_a_pod_replaced_mid_run_...).
         self.assertEqual(repeated, [("pods", NS), ("replicasets", NS)], reads)
-        self.assertEqual([r for r in reads if r in repeated].count(("pods", NS)), 2, reads)
+        self.assertEqual(reads.count(("pods", NS)), 2, reads)
+        self.assertEqual(reads.count(("replicasets", NS)), 2, reads)
 
     def test_every_owner_named_must_vouch(self):
         # One good owner beside one that doesn't exist: the object isn't vouched for.
@@ -1032,6 +1084,53 @@ class OwnerVouchesTest(_MismatchBase):
             {"kind": "Deployment", "name": d} for d in pc.ANSWER_DEPLOYMENTS]
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_every_owner_must_vouch_whatever_its_place(self):
+        # The bad owner last, then first: reading only the first or only the last owner fails one of them.
+        for refs in ([{"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]},
+                      {"kind": "Deployment", "name": "gone", "uid": "u-gone"}],
+                     [{"kind": "Deployment", "name": "gone", "uid": "u-gone"},
+                      {"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]}]):
+            with self.subTest(first=refs[0]["name"]):
+                cl = Cluster()
+                cl.namespaced["deployments"].append(labelled("leftover"))
+                cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = refs
+                self.assert_mismatch(cl, "kubeagents-system/deployments/leftover")
+
+    def test_an_owner_vouched_for_through_its_own_chain_does_not_end_the_check(self):
+        # The first owner passes only through its own owner (a chart PlatformAgent); the second must still be read.
+        for second, clean in (({"kind": "Deployment", "name": "gone", "uid": "u-gone"}, False),
+                              ({"kind": "Deployment", "name": pc.ANSWER_DEPLOYMENTS[0]}, True)):
+            with self.subTest(second=second["name"]):
+                cl = Cluster()
+                cl.custom["platformagents." + pc.CR_GROUP] = [labelled("platform-agent", CHART)]
+                cl.namespaced["deployments"].append(labelled("chained", owner={"kind": "PlatformAgent",
+                                                                               "name": "platform-agent"}))
+                cl.namespaced["deployments"].append(labelled("leftover"))
+                cl.namespaced["deployments"][-1]["metadata"]["ownerReferences"] = [
+                    {"kind": "Deployment", "name": "chained"}, second]
+                code, c = check(cl)
+                hits = [f for f in c.findings if f.startswith("kubeagents-system/deployments/leftover ")]
+                self.assertEqual(hits == [], clean, c.findings)
+
+    def test_a_pod_or_any_operator_kind_can_vouch(self):
+        # Every kind OWNER_RESOURCES lists beyond the controllers: dropping one makes its owned object a mismatch.
+        # Named here, not read from OWNER_RESOURCES, so a kind dropped or misspelled there fails.
+        kinds = [("Pod", None)] + [(k, f"{r}.{pc.CR_GROUP}") for k, r in (
+            ("PlatformAgent", "platformagents"), ("AgentProfile", "agentprofiles"),
+            ("AgentSchedule", "agentschedules"), ("AgentPlugin", "agentplugins"),
+            ("DispatchJobTemplate", "dispatchjobtemplates"), ("ScheduleRunners", "schedulerunners"),
+            ("TeamBinding", "teambindings"), ("Tier", "tiers"))]
+        for kind, resource in kinds:
+            with self.subTest(kind=kind):
+                cl = Cluster()
+                if resource is None:
+                    cl.namespaced["pods"].append(labelled("keeper", CHART, spec={"containers": [{}]}))
+                else:
+                    cl.custom[resource] = [labelled("keeper", CHART)]
+                cl.namespaced["services"].append(labelled("owned", owner={"kind": kind, "name": "keeper"}))
+                code, c = check(cl)
+                self.assertEqual([f for f in c.findings if "services/owned" in f], [], c.findings)
 
     def test_the_operators_real_owner_chain_fits_within_the_hops(self):
         # A pod, its ReplicaSet, their Deployment, then the PlatformAgent the chart labels: three hops.
@@ -1052,6 +1151,10 @@ class OwnerVouchesTest(_MismatchBase):
                 ("unknown kind", {"kind": "Node", "name": "n", "uid": "u-n"}, "(owner Node/n is not a kind that vouches)"),
                 ("no uid", {"kind": "Deployment", "name": "litellm", "uid": None},
                  "(owner Deployment/litellm is named without a uid)"),
+                ("no name", {"kind": "Deployment", "name": "", "uid": "u-x"},
+                 "(owner Deployment/ is named without a name)"),
+                ("a kind with control characters", {"kind": "Deploy\x1bment\nX", "name": "n", "uid": "u-n"},
+                 "(owner Deploy?ment?X/n is not a kind that vouches)"),
                 ("an owner that fails", {"kind": "Service", "name": "stray"},
                  "(owner Service/stray doesn't pass: it names no owner)")):
             with self.subTest(case=case):
@@ -1282,6 +1385,17 @@ class ControllerTemplateTest(_MismatchBase):
         code, c = check(cl)
         self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings),
                          ["replicasets tools/app-1", "statefulsets tools/side"], c.findings)
+
+    def test_an_exempt_parent_beside_a_parent_that_is_not_exempt_passes_on_nothing(self):
+        # Both owners are the template parent's kind and both resolve; only one is exempt. Every one must be.
+        cl = Cluster()
+        cl.other_deployments.append(controller("Deployment", "app", "tools", {"containers": [{}]}, labels=CHART))
+        cl.other_deployments.append(controller("Deployment", "plain", "tools", {"containers": [{}]}))
+        rs = controller("ReplicaSet", "app-1", "tools", HOST_NET)
+        rs["metadata"]["ownerReferences"] = [{"kind": "Deployment", "name": "app"}, {"kind": "Deployment", "name": "plain"}]
+        cl.other_replicasets.append(rs)
+        code, c = check(cl)
+        self.assertEqual(sorted(f.split(" has ")[0] for f in c.findings), ["replicasets tools/app-1"], c.findings)
 
     def test_statefulset_and_job_templates_are_read(self):
         cl = Cluster()

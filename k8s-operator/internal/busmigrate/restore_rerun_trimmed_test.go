@@ -23,6 +23,7 @@ import (
 // succeed and end where the first did: the same config, last sequence and
 // message count. Runs against the real binaries in the bus version workflow.
 func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *testing.T) {
+	// Serial: swaps package-level restoreLog and starts a 3-server cluster via clusterOf, which frees route ports before nats-server binds them.
 	const maxAge = 3 * time.Second
 	const seeded = 20
 	src := startServer(t, "a2a-nats-0", t.TempDir(), 0)
@@ -63,23 +64,21 @@ func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *t
 	s1 := startServer(t, "a2a-nats-1", filepath.Join(base, "1"), 16252)
 	s2 := startServer(t, "a2a-nats-2", filepath.Join(base, "2"), 16253)
 	defer shutdown(s2, s1, s0)
+	// Run before the shutdown: a failure here has turned on a peer the meta
+	// group showed offline mid-run (#11015), which only the servers' own
+	// views and logs can explain.
+	defer func() {
+		if t.Failed() {
+			logServers(t, s0, s1, s2)
+		}
+	}()
 	nc, err := nats.Connect(s1.ClientURL())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer nc.Close()
 	ctx := context.Background()
-	js, err := nc.JetStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if _, err := js.AccountInfo(); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("the cluster's JetStream never came up: %v", err)
-		}
-	}
+	waitMetaFormed(t, s0, s1, s2)
 
 	// Past max_age, so the restored stream is trimmed as soon as it exists.
 	time.Sleep(time.Until(meta.State.FirstTime.Add(maxAge + time.Second)))
@@ -98,7 +97,7 @@ func TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid(t *t
 	restoreLog = &logged
 	defer func() { restoreLog = os.Stderr }()
 	if _, _, err := restoreAll(ctx, nc, []string{"TASKS"}, dir, run, 3); err != nil {
-		t.Fatalf("second run: %v", err)
+		t.Fatalf("second run: %v\nattempt log:\n%s", err, logged.String())
 	}
 	// The second run took the held name's path: its first attempt refused
 	// 10130, the name freed, and a later attempt restored.

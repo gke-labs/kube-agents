@@ -280,18 +280,7 @@ func creatorPolicyLoosened(policy *admissionregistrationv1.ValidatingAdmissionPo
 // UPDATE of agentschedules in the operator's group, at every version and by
 // any name, in namespace, and excludes none.
 func creatorPolicyMatchesEverySchedule(mc *admissionregistrationv1.MatchResources, namespace string) bool {
-	if mc == nil || len(mc.ExcludeResourceRules) != 0 || !coversNamespace(mc.NamespaceSelector, namespace) || !selectsEverything(mc.ObjectSelector) {
-		return false
-	}
-	for _, r := range mc.ResourceRules {
-		if slices.Contains(r.APIGroups, agentv1alpha1.GroupVersion.Group) && slices.Contains(r.APIVersions, "*") &&
-			slices.Contains(r.Resources, agentScheduleResource) && len(r.ResourceNames) == 0 &&
-			slices.Contains(r.Operations, admissionregistrationv1.Create) && slices.Contains(r.Operations, admissionregistrationv1.Update) &&
-			(r.Scope == nil || *r.Scope == admissionregistrationv1.AllScopes || *r.Scope == admissionregistrationv1.NamespacedScope) {
-			return true
-		}
-	}
-	return false
+	return admissionMatchesEveryWrite(mc, namespace, agentScheduleResource)
 }
 
 // creatorPolicyMatchCondition is the shipped match condition for an operator

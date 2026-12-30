@@ -120,6 +120,7 @@ jobs:
   publish-release:
     name: Publish GA Release
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     needs: evaluate-schedule
     # The same repository and branch guard as the gate job, plus its verdict.
     # Pins execution to the main branch on gke-labs/kube-agents and requires the
@@ -153,7 +154,7 @@ jobs:
     steps:
       - name: Generate Release Bot Token
         id: release-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}
@@ -208,7 +209,7 @@ jobs:
       - name: Authenticate to Google Cloud for the Artifact Registry repositories
         id: artifact-registry-auth
         if: steps.artifact-registry-hosts.outputs.candidate != '' || steps.artifact-registry-hosts.outputs.additional != ''
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           token_format: access_token
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
@@ -359,7 +360,7 @@ jobs:
         id: auth-validated-list
         if: steps.verify-eligibility.outputs.skip_release != 'true'
         continue-on-error: true
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
           service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
@@ -410,7 +411,9 @@ jobs:
   # A new release can contain upgrade-table fragments (docs/upgrade-pending/), and
   # `make docs-check-upgrade-releases` then fails pushes to main once the
   # release is PENDING_GRACE_HOURS (48 h) old, until they are moved into the table. This job opens the pull request that moves them,
-  # by the rule that check uses, minutes after the tag. It writes no commit to
+  # by the rule that check uses, minutes after the tag, and records the release's
+  # date in scripts/release/release-dates.txt, which upgrade.sh reads to hold an
+  # upgrade to the 30-day window. It writes no commit to
   # main: the pull request goes through review and the merge queue like any
   # other. Its own job, so the publish job's token keeps its permissions and a
   # failure here leaves the published release alone.
@@ -431,7 +434,7 @@ jobs:
       # workflow, so its required checks would never run: the release bot opens it.
       - name: Generate Release Bot Token
         id: relabel-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.RELEASE_BOT_APP_PRIVATE_KEY }}

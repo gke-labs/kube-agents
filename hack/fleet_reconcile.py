@@ -1504,6 +1504,10 @@ def reconcile_pool(server, owner, runner=tofu_runner, dry_run=False, known=None,
             with run.lock:
                 if not pending:
                     return
+                # Re-check under the lock: a sibling worker may have called
+                # run.stop() (which also holds run.lock) or a termination may
+                # have landed after stop_reason() returned None.
+                stop = stop or run._stop or (REASON_NOT_REACHED_TERMINATED if terminating() else None)
                 if stop:
                     drain(stop)
                     return

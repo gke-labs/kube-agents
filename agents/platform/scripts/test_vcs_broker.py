@@ -1382,6 +1382,99 @@ class RepositoryVerbTest(unittest.TestCase):
         )
         self.assertEqual(self.remote_tip("topic"), second)
 
+    def test_publish_reads_the_remote_branch_from_the_ref_with_its_exact_name(self):
+        # `ls-remote` matches on the tail; only the exact ref is the branch.
+        branch = "topic/replicas"
+        git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
+        self.commit_in(self.seed, "other.txt", "x\n", "another ref")
+        git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/foo/refs/heads/{branch}")
+        git(self.seed, "checkout", "--quiet", "main")
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", branch)
+        request = {"repository": "local.test/acme/infra", "branch": branch, "target": "main"}
+        # The remote does not hold the branch: a first publish.
+        first = self.commit_in(work, "a.txt", "a\n", "a change")
+        self.broker.publish(
+            {**request, "baseRevision": answer["revision"], "bundleBase64": self.bundle_of(work, branch, answer["revision"])}
+        )
+        self.assertEqual(self.remote_tip(branch), first)
+        # The remote holds the branch: the next publish builds on its head.
+        second = self.commit_in(work, "b.txt", "b\n", "another round")
+        self.broker.publish({**request, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)})
+        self.assertEqual(self.remote_tip(branch), second)
+
+    def test_publish_refuses_a_branch_read_whose_answer_is_not_complete(self):
+        # `publish` refuses a branch read with the status 0 whose answer the
+        # runner cut short, in front of the label step and of the push.
+        branch, unlisted = "topic/replicas", "topic/notes"
+        git(self.seed, "checkout", "--quiet", "-B", "scratch", "main")
+        self.commit_in(self.seed, "other.txt", "x\n", "another ref")
+        for other in ("foo", "zoo"):
+            git(self.seed, "push", "--quiet", "origin", f"scratch:refs/heads/{other}/refs/heads/{branch}")
+        git(self.seed, "checkout", "--quiet", "main")
+        # The count of lines that the runner keeps of the answer, or None for the whole answer.
+        kept = {"lines": None}
+        reads = (f"refs/heads/{branch}", f"refs/heads/{unlisted}")
+
+        def runner(argv, cwd, check=True, config=(), **more):
+            done = git_runner(argv, cwd, check=check, config=config, **more)
+            if kept["lines"] is not None and "ls-remote" in argv and argv[-1] in reads:
+                lines = done.stdout.split("\n")[: kept["lines"]]
+                done.stdout, done.truncated = "\n".join(lines) + "\n", True
+            return done
+
+        broker = VcsBroker(self.scratch, git_runner=runner)
+        broker.registry.hosts["local.test"] = self.forge
+
+        def refused(payload):
+            with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+                with self.assertRaises(WorkspaceError) as raised:
+                    broker.publish(payload)
+            self.assertEqual(502, raised.exception.status)
+            self.assertEqual("FORGE_CALL_FAILED", raised.exception.fields.get("code"))
+            self.assertEqual(
+                f"could not read {branch} from the remote: the list of refs is not complete",
+                str(raised.exception),
+            )
+            self.assertEqual([], taken_off.call_args_list)
+
+        def published(payload):
+            # The branches that the label step of one publish was called for.
+            with mock.patch.object(broker, "_drop_practice_label", return_value=[]) as taken_off:
+                broker.publish(payload)
+            return [call.args[1] for call in taken_off.call_args_list]
+
+        work, answer = self.clone_locally()
+        request = {"repository": "local.test/acme/infra", "target": "main", "baseRevision": answer["revision"]}
+        # A branch read with the status 2: a first publish.
+        git(work, "checkout", "--quiet", "-b", unlisted)
+        note = self.commit_in(work, "n.txt", "n\n", "a note")
+        kept["lines"] = 1
+        opening = {**request, "branch": unlisted, "bundleBase64": self.bundle_of(work, unlisted, answer["revision"])}
+        self.assertEqual([], published(opening))
+        self.assertEqual(self.remote_tip(unlisted), note)
+        # The remote does not hold the branch: a first publish.
+        git(work, "checkout", "--quiet", "-b", branch, answer["revision"])
+        first = self.commit_in(work, "a.txt", "a\n", "a change")
+        opening = {**request, "branch": branch, "bundleBase64": self.bundle_of(work, branch, answer["revision"])}
+        refused(opening)
+        self.assertEqual("", git(self.origin, "for-each-ref", f"refs/heads/{branch}").stdout)
+        kept["lines"] = None
+        self.assertEqual([], published(opening))
+        self.assertEqual(self.remote_tip(branch), first)
+        # The remote holds the branch: one kept line, and two.
+        second = self.commit_in(work, "b.txt", "b\n", "another round")
+        later = {**request, "branch": branch, "baseRevision": first, "bundleBase64": self.bundle_of(work, branch, first)}
+        for lines in (1, 2):
+            with self.subTest(lines=lines):
+                kept["lines"] = lines
+                refused(later)
+                self.assertEqual(self.remote_tip(branch), first)
+        # The whole answer: the same request is published, and the label step runs.
+        kept["lines"] = None
+        self.assertEqual([branch], published(later))
+        self.assertEqual(self.remote_tip(branch), second)
+
     def test_advance_is_refused_on_a_branch_carrying_no_open_proposal(self):
         """The waiver is for a proposal branch, and the forge is asked whether it is one.
 
@@ -4346,9 +4439,9 @@ class ForgeWithoutLabelsTest(unittest.TestCase):
         self.assertIs(self.broker.capabilities({"repository": "acme/infra"})["labels"], True)
         for forge in providers.AVAILABLE:
             with self.subTest(forge=forge.name):
-                # Bitbucket Cloud and Data Center have no labels; every other
-                # forge does.
-                self.assertIs(forge.labels, not forge.name.startswith("bitbucket"))
+                # Bitbucket Cloud, Bitbucket Data Center, and Azure DevOps have
+                # no broker-managed labels; every other forge does.
+                self.assertIs(forge.labels, not (forge.name.startswith("bitbucket") or forge.name == "azure-devops"))
 
     def test_every_label_field_is_refused_before_the_forge_is_called(self):
         cases = (
@@ -4463,10 +4556,10 @@ class IdentityWithoutCurrentUserRouteTest(unittest.TestCase):
     def test_github_and_gitlab_do_not_require_an_identity(self):
         for forge in providers.AVAILABLE:
             with self.subTest(forge=forge.name):
-                # A Bitbucket token always acts as an account, so an unknown
-                # login there is a fault; GitHub and GitLab keep "" as "do not
-                # compare".
-                self.assertIs(forge.identity_required, forge.name.startswith("bitbucket"))
+                # Bitbucket and Azure DevOps tokens always act as an account,
+                # so an unknown login there is a fault; GitHub and GitLab keep
+                # "" as "do not compare".
+                self.assertIs(forge.identity_required, forge.name.startswith("bitbucket") or forge.name == "azure-devops")
                 self.assertEqual("", forge.identity)
 
 
@@ -5131,6 +5224,77 @@ class SnapshotTest(unittest.TestCase):
                 self.assertEqual([], forge.read_ensured)
                 self.assertEqual([], self.calls)
 
+    def test_a_clone_is_served_for_each_role_of_its_set(self):
+        # `held_to` is the set of roles that the dispatcher admits the caller
+        # for. A role of the set is served on the credential of that role.
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        for role, held_to in (
+            ("managed", frozenset({"managed"})),
+            ("managed", frozenset({"managed", "project"})),
+            ("project", frozenset({"managed", "project"})),
+        ):
+            with self.subTest(role=role, held_to=sorted(held_to)):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=lambda forge, repo, role=role: role)
+                answer = broker.clone({"repository": self.REPOSITORY}, held_to=held_to)
+                self.assertEqual(self.main_tip, answer["revision"])
+                if role == "managed":
+                    self.assertEqual((["acme/infra"], []), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(("credential.helper", "!managed"),)}, self.configs())
+                else:
+                    self.assertEqual(([], ["acme/infra"]), (self.refreshed, forge.read_ensured))
+                    self.assertEqual({(self.HELPER_CLEARED, *read_config)}, self.configs())
+
+    def test_a_clone_answers_for_a_role_outside_its_set_as_for_an_unregistered_repository(self):
+        # The role that `clone` reads is held to `held_to`. Outside the set
+        # the answer is the refusal that `clone` has for an unregistered
+        # repository, with the same status, code and text; no credential is
+        # made current and no git command runs. Lists that cannot be read are
+        # a 503 with each set.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        managed, with_project = frozenset({"managed"}), frozenset({"managed", "project"})
+        lists_unavailable = (503, "REPOSITORY_LISTS_UNAVAILABLE", "the repository lists could not be read")
+        not_managed = (
+            403,
+            "REPOSITORY_NOT_MANAGED",
+            "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+        )
+        cases = (
+            ("a project repository, project not in the set", lambda forge, repo: "project", managed, not_managed),
+            ("an unregistered repository", lambda forge, repo: "unregistered", with_project, not_managed),
+            ("a context repository", lambda forge, repo: "context", with_project, not_managed),
+            ("lists that cannot be read", unreadable, managed, lists_unavailable),
+            ("lists that cannot be read, project in the set", unreadable, with_project, lists_unavailable),
+        )
+        for case, role_of, held_to, want in cases:
+            with self.subTest(case=case):
+                self.calls.clear()
+                self.refreshed.clear()
+                forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+                forge.credential.config = (("credential.helper", "!managed"),)
+                broker = self.make_broker(forge, repository_role=role_of)
+                with self.assertRaises(WorkspaceError) as caught:
+                    broker.clone({"repository": self.REPOSITORY}, held_to=held_to)
+                exc = caught.exception
+                self.assertEqual(want, (exc.status, exc.fields.get("code"), str(exc)))
+                self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
+
+    def test_a_clone_with_no_role_reader_rides_the_managed_credential_with_each_set(self):
+        # A broker with no role reader reads no role, so no set applies.
+        for held_to in (None, frozenset({"managed"}), frozenset({"managed", "project"})):
+            with self.subTest(held_to=held_to):
+                self.calls.clear()
+                self.refreshed.clear()
+                broker = self.make_broker(repository_role=None)
+                answer = broker.clone({"repository": self.REPOSITORY}, held_to=held_to)
+                self.assertEqual(self.main_tip, answer["revision"])
+                self.assertEqual(["acme/infra"], self.refreshed)
+
     def test_a_read_credential_that_clears_the_helper_itself_is_not_given_a_second_clear(self):
         config = (("http.extraheader", "x"), self.HELPER_CLEARED)
         forge = ContextReadingForge(self.forges, self.refreshed, read_config=config)
@@ -5279,6 +5443,74 @@ class SnapshotTest(unittest.TestCase):
             str(caught.exception),
         )
         self.assertEqual(([], []), (asked, self.calls))
+
+    # -- a set of roles that holds the unregistered role ----------------------
+
+    SERVED_WITH_NO_HOLD = frozenset({"managed", "context", "unregistered"})
+
+    def test_a_set_with_the_unregistered_role_serves_each_role_of_the_set_as_no_set_does(self):
+        # With `held_to`, a role of the set gets the answer and the credential
+        # that the verb gives with no set: the managed credential, the
+        # read-only one, or none.
+        def unreadable(forge, repo):
+            raise RuntimeError("kubectl exited 1")
+
+        read_config = (("http.extraheader", "AUTHORIZATION: basic eA=="),)
+        cases = (
+            ("a managed repository", lambda forge, repo: "managed"),
+            ("a context repository", lambda forge, repo: "context"),
+            ("an unregistered repository", lambda forge, repo: "unregistered"),
+            ("lists that cannot be read", unreadable),
+            ("no role reader", None),
+        )
+
+        def served(role_of, held_to) -> tuple:
+            self.calls.clear()
+            self.refreshed.clear()
+            forge = ContextReadingForge(self.forges, self.refreshed, read_config=read_config)
+            forge.credential.config = (("credential.helper", "!managed"),)
+            broker = self.make_broker(forge, repository_role=role_of)
+            answer = broker.snapshot({"repository": self.REPOSITORY}, held_to=held_to)
+            return answer["role"], answer["revision"], list(self.refreshed), list(forge.read_ensured), self.configs()
+
+        for case, role_of in cases:
+            with self.subTest(case=case):
+                self.assertEqual(served(role_of, None), served(role_of, self.SERVED_WITH_NO_HOLD))
+        # Lists that cannot be read are logged as with no set.
+        with self.assertLogs(vcs_broker.LOGGER, level="WARNING") as logs:
+            self.assertEqual("unregistered", served(unreadable, self.SERVED_WITH_NO_HOLD)[0])
+        self.assertIn("could not be read", "\n".join(logs.output))
+
+    def test_a_set_with_the_unregistered_role_reads_a_name_from_outside_the_host_table(self):
+        url = (self.forges / "acme/infra").as_uri()
+        broker = self.make_broker(
+            repository_role=lambda forge, repo: "managed",
+            bare_name_fallback=lambda repository, forges: ("elsewhere", "acme/infra", url),
+        )
+        answer = broker.snapshot({"repository": "acme/infra"}, held_to=self.SERVED_WITH_NO_HOLD)
+        self.assertEqual(("unregistered", self.main_tip), (answer["role"], answer["revision"]))
+        self.assertEqual([], self.refreshed)
+
+    def test_a_set_with_the_unregistered_role_and_no_project_role_refuses_a_project_repository(self):
+        # The role that the verb reads is held to the set: the project role is
+        # outside it, and the answer is the refusal of an unregistered
+        # repository. No credential is made current and no git command runs.
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+        forge.credential.config = (("credential.helper", "!managed"),)
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "project")
+        with self.assertNoLogs(vcs_broker.LOGGER, level="WARNING"):
+            with self.assertRaises(WorkspaceError) as caught:
+                broker.snapshot({"repository": self.REPOSITORY}, held_to=self.SERVED_WITH_NO_HOLD)
+        exc = caught.exception
+        self.assertEqual(
+            (
+                403,
+                "REPOSITORY_NOT_MANAGED",
+                "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+            ),
+            (exc.status, exc.fields.get("code"), str(exc)),
+        )
+        self.assertEqual(([], [], []), (self.refreshed, forge.read_ensured, self.calls))
 
     def test_a_fallback_name_is_cloned_from_its_url_with_no_credential(self):
         url = (self.forges / "acme/infra").as_uri()
@@ -7260,6 +7492,117 @@ class ProposalStateRefusedTest(unittest.TestCase):
         # An adapter that cannot read a state raises with a code that no
         # refusal of the broker has.
         self.assertNotIn(providers.base.PROPOSAL_STATE_UNREAD_CODE, codes)
+
+
+class PublishCommitListTest(unittest.TestCase):
+    """`publish` holds the identities of its new commits on a list of commits that is complete."""
+
+    ADDRESS = GIT_ENV["GIT_AUTHOR_EMAIL"]
+    BRANCH = "fix/replicas"
+    NOT_COMPLETE = "could not verify commit identities before pushing: the list of commits is not complete"
+
+    clone_locally = RepositoryVerbTest.clone_locally
+    bundle_of = RepositoryVerbTest.bundle_of
+    commit_in = RepositoryVerbTest.commit_in
+    remote_tip = RepositoryVerbTest.remote_tip
+
+    def setUp(self):
+        RepositoryVerbTest.setUp(self)
+        # What a test does to the answer of `git log`, the list of the commits.
+        self.change_list = None
+
+        def runner(argv, cwd, check=True, config=(), **more):
+            done = git_runner(argv, cwd, check=check, config=config, **more)
+            if self.change_list is not None and "log" in argv:
+                self.change_list(done)
+            return done
+
+        self.broker = VcsBroker(
+            self.scratch, git_runner=runner, allowed_commit_emails=lambda host, viewer: frozenset({self.ADDRESS})
+        )
+        self.broker.registry.hosts["local.test"] = self.forge
+
+    def publish_one_commit(self):
+        work, answer = self.clone_locally()
+        git(work, "checkout", "--quiet", "-b", self.BRANCH)
+        tip = self.commit_in(work, "README.md", "changed\n", "change it")
+        request = {
+            "repository": "local.test/acme/infra",
+            "branch": self.BRANCH,
+            "target": "main",
+            "baseRevision": answer["revision"],
+            "bundleBase64": self.bundle_of(work, self.BRANCH, answer["revision"]),
+        }
+        return tip, request
+
+    def assert_refused(self, request, text=NOT_COMPLETE):
+        with self.assertRaises(WorkspaceError) as caught:
+            self.broker.publish(request)
+        self.assertEqual(403, caught.exception.status)
+        self.assertEqual("FORBIDDEN_COMMIT_IDENTITY", caught.exception.fields["code"])
+        self.assertEqual(text, str(caught.exception))
+        on_the_remote = git(self.origin, "rev-parse", "--verify", "--quiet", f"refs/heads/{self.BRANCH}", check=False)
+        self.assertNotEqual(0, on_the_remote.returncode, "a refused publish put the branch on the remote")
+
+    def test_a_complete_list_of_the_installs_commits_is_published(self):
+        tip, request = self.publish_one_commit()
+        seen = []
+        self.change_list = lambda done: seen.append(done.stdout)
+        self.assertEqual(tip, self.broker.publish(request)["revision"])
+        self.assertEqual(tip, self.remote_tip(self.BRANCH))
+        self.assertEqual([f"{self.ADDRESS}\x00{self.ADDRESS}\n"], seen)
+
+    def test_a_list_that_the_runner_cut_short_is_refused(self):
+        _, request = self.publish_one_commit()
+
+        def cut(done):
+            done.truncated = True
+
+        self.change_list = cut
+        self.assert_refused(request)
+
+    def test_a_line_that_is_no_pair_of_addresses_is_refused(self):
+        _, request = self.publish_one_commit()
+        pair = f"{self.ADDRESS}\x00{self.ADDRESS}\n"
+        lists = {
+            "a line with one address": f"{self.ADDRESS}\n{pair}",
+            "a line with no separator behind a pair": f"{pair}{self.ADDRESS}\n",
+            "an empty line": f"\n\n{pair}",
+        }
+        for name, text in lists.items():
+            with self.subTest(case=name):
+
+                def replace(done, text=text):
+                    done.stdout = text
+
+                self.change_list = replace
+                self.assert_refused(request)
+
+    def test_a_read_of_the_list_that_fails_is_refused(self):
+        _, request = self.publish_one_commit()
+        frame = "could not verify commit identities before pushing: "
+        answers = {
+            "an error text": ("fatal: bad revision\n", f"{frame}fatal: bad revision"),
+            "a blank error text": ("\n", frame),
+            "no text": ("", f"{frame}git log failed"),
+        }
+        for name, (stderr, text) in answers.items():
+            with self.subTest(case=name):
+
+                def fail(done, stderr=stderr):
+                    done.returncode, done.stdout, done.stderr = 1, "", stderr
+
+                self.change_list = fail
+                self.assert_refused(request, text)
+
+    def test_a_commit_of_another_address_is_refused(self):
+        _, request = self.publish_one_commit()
+
+        def other(done):
+            done.stdout = f"other@example.com\x00{self.ADDRESS}\n"
+
+        self.change_list = other
+        self.assert_refused(request, "bundle contains commit identity other@example.com outside install commit addresses")
 
 
 if __name__ == "__main__":
