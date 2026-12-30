@@ -885,8 +885,9 @@ lost start, because a create the daemon gave up on still commits, and fewer than
 alerts (the plant failed, or the daily Warning alert limit refused part of the burst) is an error.
 `triage_route`, in its own module (`bench/kube_agents_bench/triage_route.py`), grades the event
 watcher's own triage submit: it reads `TRIAGE_SUBMIT` off the gateway Deployment's `agent-api-auth` container
-first, and the switch off or set indirectly is an error, not a fail. It then reads the admitted
-`intercepted_events` rows in its `namespace` written since the namespace was created, and those of
+first, and the switch off or set indirectly is an error, not a fail. It then reads the event watcher's admitted
+`intercepted_events` rows in its `namespace` (not the stall watch's or the drift detector's, which go
+through `/inject` by design) written since the namespace was created, and those of
 the pods in it now (by pod UID), so a pod replaced mid-run keeps its rows and an earlier run's stay
 out, and passes when at least
 `min_alerts` (default 1) live pods have an admitted alert and every one of those rows reads route `watcher`

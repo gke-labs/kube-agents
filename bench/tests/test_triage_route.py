@@ -82,13 +82,14 @@ def _row(
     notified: int = 1,
     namespace: str = NAMESPACE,
     created_at: str = RUN_ROW,
+    reason: str = "BackOff",
 ) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute(
             "INSERT INTO intercepted_events (namespace, workload, object_uid, reason, severity, notified, "
             "session_id, triage_route, triage_task_id, created_at) "
-            "VALUES (?, 'w', ?, 'BackOff', 'warning', ?, 'k8s-evt-1', ?, ?, ?)",
-            (namespace, uid, notified, route, task, created_at),
+            "VALUES (?, 'w', ?, ?, 'warning', ?, 'k8s-evt-1', ?, ?, ?)",
+            (namespace, uid, reason, notified, route, task, created_at),
         )
 
 
@@ -97,6 +98,9 @@ def _no_host_store(monkeypatch: pytest.MonkeyPatch) -> None:
     # The read prefers SESSION_KV_DB_PATH over its argument, as in the pod; a host value must
     # not stand in for each test's own store.
     monkeypatch.delenv("SESSION_KV_DB_PATH", raising=False)
+    # read_switch names the gateway from these; a host value must not rename it under a test.
+    monkeypatch.delenv("AGENT_DEPLOYMENT", raising=False)
+    monkeypatch.delenv("AGENT_NAMESPACE", raising=False)
 
 
 @pytest.fixture
@@ -232,6 +236,28 @@ def test_a_gone_pods_or_another_objects_start_does_not_count_for_a_live_pod(
     status, reason, _ = _grade(kv)
     assert status == "error", reason
     assert "admitted" in reason
+
+
+@pytest.mark.parametrize("reason", triage_route.LEDGER_ONLY_REASONS)
+def test_the_stall_watchs_and_drift_detectors_rows_are_not_graded(
+    kv: Path, reason: str
+) -> None:
+    # Their rows sit in the same table and namespace, keyed by a session id, always from /inject.
+    _row(kv, "uid-1", "watcher", "task-7")
+    _row(kv, "k8s-stall-1", reason=reason)
+    status, reason_text, raw = _grade(kv)
+    assert status == "pass", reason_text
+    assert not raw["other_routes"]
+
+
+def test_the_ledger_only_reasons_are_the_stores() -> None:
+    text = STORE_SCRIPT.read_text()
+    stall, drift = triage_route.LEDGER_ONLY_REASONS
+    assert f'STALL_LEDGER_REASON = "{stall}"' in text
+    assert f'DRIFT_LEDGER_REASON = "{drift}"' in text
+    # The pod-side script carries its own copy of the tuple.
+    quoted = ", ".join(f'"{r}"' for r in triage_route.LEDGER_ONLY_REASONS)
+    assert f"LEDGER_ONLY_REASONS = ({quoted})" in triage_route._READ_SCRIPT
 
 
 def test_a_live_pods_row_is_graded_whenever_it_was_written(kv: Path) -> None:
@@ -410,6 +436,30 @@ def test_read_switch_reads_the_watchers_init_sidecar(
         ({"env": [{"name": "TRIAGE_SUBMIT", "value": "false"}]}, True, "false"),
         ({"env": [{"name": "OTHER", "value": "x"}]}, True, ""),
         ({}, True, ""),
+        # EnvVar.Value is omitempty: a literal "" reads back as a bare name, and an explicit
+        # entry still wins over envFrom.
+        ({"env": [{"name": "TRIAGE_SUBMIT"}]}, True, ""),
+        (
+            {
+                "env": [{"name": "TRIAGE_SUBMIT"}],
+                "envFrom": [{"configMapRef": {"name": "c"}}],
+            },
+            True,
+            "",
+        ),
+        (
+            {
+                "env": [
+                    {
+                        "name": "TRIAGE_SUBMIT",
+                        "value": None,
+                        "valueFrom": {"configMapKeyRef": {}},
+                    }
+                ]
+            },
+            True,
+            triage_route.SWITCH_INDIRECT,
+        ),
         (
             {"env": [{"name": "TRIAGE_SUBMIT", "valueFrom": {"configMapKeyRef": {}}}]},
             True,

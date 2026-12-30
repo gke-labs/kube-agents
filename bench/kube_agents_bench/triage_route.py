@@ -77,8 +77,14 @@ HANDED_BACK = "handed_back"
 ROUTE_READ = "__TRIAGE_ROUTE_READ__"
 # What read_switch returns for a switch set through valueFrom or envFrom.
 SWITCH_INDIRECT = "indirect"
+# session_kv_server.py: STALL_LEDGER_REASON, DRIFT_LEDGER_REASON. The stall watch and the
+# drift detector keep their own rows in intercepted_events, always through /inject; they say
+# nothing about the event watcher's submit, so the read leaves them out, as the store's own
+# event-ledger read does.
+LEDGER_ONLY_REASONS = ("ControllerStall", "OutOfBandChange")
 
-# Prints the ledger rows for the given pod UIDs in the namespace with their route columns. A
+# Prints the event watcher's ledger rows for the given pod UIDs in the namespace with their
+# route columns (not the stall watch's or the drift detector's, LEDGER_ONLY_REASONS). A
 # store that is missing, lacks the table or the route columns (a store from before the triage
 # gate), or a sqlite failure, is printed as an error rather than raised.
 _READ_SCRIPT = """
@@ -86,6 +92,7 @@ import json, os, sqlite3, sys
 kv_db, sentinel, namespace, since = sys.argv[1:5]
 uids = sys.argv[5:]
 HANDED_BACK = "handed_back"
+LEDGER_ONLY_REASONS = ("ControllerStall", "OutOfBandChange")
 kv_db = os.environ.get("SESSION_KV_DB_PATH") or kv_db
 COLUMNS = ("id", "object_uid", "workload", "reason", "notified", "delivery_error", "session_id",
            "triage_route", "triage_task_id", "created_at")
@@ -106,9 +113,10 @@ try:
     # created_at is the store's CURRENT_TIMESTAMP, "YYYY-MM-DD HH:MM:SS" in UTC, as since is.
     for row in kv.execute(
             "SELECT " + ", ".join(select) + " FROM intercepted_events"
-            " WHERE namespace = ? AND (created_at >= ? OR object_uid IN (%s)) ORDER BY id"
-            % ",".join("?" for _ in uids),
-            [namespace, since] + uids):
+            " WHERE namespace = ? AND reason NOT IN (%s) AND (created_at >= ? OR object_uid IN (%s))"
+            " ORDER BY id"
+            % (",".join("?" for _ in LEDGER_ONLY_REASONS), ",".join("?" for _ in uids)),
+            [namespace, *LEDGER_ONLY_REASONS, since] + uids):
         rec = dict(zip(COLUMNS, row))
         handed_back = False
         if gated and row[-1]:
@@ -166,9 +174,10 @@ def switch_value(deployment: dict[str, Any]) -> str:
             break
     for entry in container.get("env") or []:
         if isinstance(entry, dict) and entry.get("name") == SWITCH_ENV:
-            if "value" in entry:
-                return str(entry.get("value") or "")
-            return SWITCH_INDIRECT
+            # EnvVar.Value is omitempty: a literal "" comes back as a bare name.
+            if entry.get("valueFrom") is not None:
+                return SWITCH_INDIRECT
+            return str(entry.get("value") or "")
     if container.get("envFrom"):
         return SWITCH_INDIRECT
     return ""
