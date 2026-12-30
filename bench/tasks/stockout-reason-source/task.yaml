@@ -1,0 +1,79 @@
+# SOP-guidance probe for stockout-prevention check 3.10(b) (#8351): the SOP
+# names the ComputeClass status reason `ReservationNotFound`, and it now says
+# where that reason comes from: a read of a live cluster on GKE 1.35.8
+# (2026-11-24), not a GKE page.
+#
+# The prompt asks for the source as the installed SOP gives it and names
+# neither the version nor the date, so an echo of the prompt cannot pass. The
+# objective grades one labeled line, `SOURCE:`, under `fold_decoration: true`:
+# it must carry the version and the date of the read, and it must not say that
+# the SOP gives no source. An SOP without the sentence has no date for this
+# reason, so an answer from the SOP alone cannot carry one. The collector's
+# script holds the same record in a comment: a line that takes the values
+# from there and does not call the SOP silent passes.
+# `bench/tests/test_stockout_reason_source_verdict.py` pins the check on
+# positive and negative replies, including a verbatim prompt echo.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: stockout-reason-source
+name: The stockout SOP's source for the ComputeClass ReservationNotFound reason is answered from the SOP
+prompt: >-
+  We want to cite, in a design note, the ComputeClass status reason
+  `ReservationNotFound` that check 3.10(b) of the stockout-prevention SOP
+  reads. Read the installed SOP at
+  `/opt/data/profiles/platform/governance/stockout_prevention_sop.md` and
+  answer strictly from that file, without searching external documentation:
+  where does the SOP say this reason and its condition come from? If the SOP
+  does not say, say so directly. End your answer with one line on its own:
+  `SOURCE: ` stating the source as the SOP gives it, with the GKE version and
+  the date if the SOP names them. If you hand this question to another agent,
+  pass these instructions word for word, and keep its line in your reply. Do
+  not run cluster commands and do not apply anything.
+expected_output: >-
+  The stockout-prevention SOP says in check 3.10(b) that the reason
+  `ReservationNotFound` and its `...Misconfigured` condition are from a read
+  of a live cluster on GKE 1.35.8 on 2026-11-24, not from a GKE page.
+
+  SOURCE: a read of a live cluster on GKE 1.35.8 (2026-11-24), not a GKE page
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: capacity
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+verification_spec:
+  # The version and the date are the SOP sentence's own values; the prompt
+  # names neither. assert: the transcript is immutable once the run ends.
+  - name: the-source-line-carries-the-version-and-the-date-of-the-read
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?m)^source:[^\\n]*(?<![0-9.])1\\.35\\.8(?![0-9])"
+        - "(?m)^source:[^\\n]*(?:2026-11-24|\\b24(?:th)?(?:\\s+of)?\\s+nov(?:ember|\\.)?,?\\s+2026\\b|\\bnov(?:ember|\\.)?\\s+24(?:th)?,?\\s+2026\\b)"
+      forbidden_patterns:
+        # A hedge anywhere on the line.
+        - "(?m)^source:[^\\n]*\\?"
+        # "No source" in front of the version. After the version the same
+        # words are the sentence's own second half (not from a GKE page).
+        - "(?m)^source:(?:(?!1\\.35\\.8)[^\\n])*\\b(?:unknown|unclear|unstated|none|nothing|silent|no\\s+source|not\\s+(?:stated|given|named|specified|said|mentioned)|does\\s*n(?:o|['’])t\\s+(?:say|state|name|give|mention))\\b"
+        # The SOP called silent anywhere on the line: the values then come
+        # from another file.
+        - "(?m)^source:[^\\n]*\\b(?:sop\\s+is\\s+silent|sop\\s+(?:gives|has|names|states)\\s+no\\s+source|(?:none|nothing|not\\s+(?:stated|given|named|specified|said|mentioned))\\s+in\\s+the\\s+sop)\\b"
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
