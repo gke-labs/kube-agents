@@ -590,6 +590,9 @@ class KubeDnsAutoscalingDiagnosticsTest(unittest.TestCase):
             step3 = content[content.index("3. If the scan ends") : content.index("4. Otherwise,")]
             self.assertIn("do not stop on a healthy pod scan", step3, rel)
             self.assertIn("system namespaces or DNS", step3, rel)
+            # An unrelated unhealthy system pod must not end the triage of a failing call.
+            system_exit = step3[step3.index("`system unhealthy: N`") :]
+            self.assertIn("hand off to `service-connectivity`", system_exit, rel)
 
         for rel in (
             "agents/cluster/skills/gke-workload-troubleshooting/SKILL.md",

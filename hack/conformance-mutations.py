@@ -2227,6 +2227,17 @@ MUTATIONS: list[Mutation] = [
         "reaches the broker's listing",
     ),
     Mutation(
+        "A3-listing-none-watch-profile-entry-off-its-pin",
+        "charts/kube-agents/templates/profiles.yaml",
+        ('      path: {{ index (include "kube-agents.helpersScriptPaths" . | fromJson) "listing-none-watch" }}\n',
+         "      path: /opt/kube-agents/scripts/helpers/listing_none_watch_row.py\n"),
+        "test_A3_the_helpers_profile_lists_each_granted_script_at_its_pinned_path",
+        "name the profile's entry by the _row.py convention the other helper "
+        "ports use, since the profile is the chart's own -- until the entry "
+        "the broker's listing grant trusts runs a file the image never vetted, "
+        "or the admission policy refuses the chart's own helpers profile",
+    ),
+    Mutation(
         "A3-listing-none-watch-switch-ignored",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not listing_none_watch_routes_on():\n        return False\n",
@@ -2875,6 +2886,15 @@ MUTATIONS: list[Mutation] = [
         "grant the gateway create on AgentSchedules with no creator policy in "
         "place -- a create whose stamp counts for nothing, or one admission "
         "would refuse",
+    ),
+    Mutation(
+        "A3-schedule-tool-served-with-agentschedules-off",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\treturn AgentSchedulesEnabled() && runClaimsDecide(agent).on\n",
+         "\treturn runClaimsDecide(agent).on\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "offer the schedule tool and hand the gateway its key with "
+        "AgentSchedules off -- a tool the gateway can only refuse",
     ),
     Mutation(
         "A3-schedule-writer-ignores-revocation",
@@ -4139,6 +4159,16 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
         "build the mark from its publisher alone, since that is the field the "
         "rule reads -- an addition's class and run then never reach the row",
+    ),
+    Mutation(
+        "A3-findings-write-mark-forwards-the-callers-bytes",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return json.dumps(mark, separators=(\",\", \":\"), ensure_ascii=False).encode(\"utf-8\"), None\n",
+         "    return raw, None\n"),
+        "test_A3_the_nudges_builtin_run_marks_a_finding_surfaced",
+        "pass a mark that passed every check on as the caller sent it, since "
+        "its fields are the allowed ones -- the listener then parses the "
+        "caller's bytes rather than a body the broker built",
     ),
     Mutation(
         "A3-findings-write-expiry-forwards-the-callers-body",
@@ -6018,7 +6048,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
          '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "let the findings key through on the route that moves the autonomy dial, so a path "
         "check in front of that key is again the only limit of what it reaches",
     ),
@@ -6027,14 +6057,14 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
          '"/v1/findings/ranked")'),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
     ),
     Mutation(
         "A3-findings-key-from-an-empty-key",
         "agents/platform/scripts/findings_key.py",
         ('    if not key:\n        return ""\n', ''),
-        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
         "derive a findings key from an empty session-KV key: a fixed value anyone can compute. "
         "NOISY by construction against the listener-start row, which holds that an empty key "
         "gives the listener no environment",
@@ -6043,7 +6073,7 @@ MUTATIONS: list[Mutation] = [
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
         ('return hmac.new(key.encode(TEXT_ENCODING), label, hashlib.sha256).hexdigest()', 'return key'),
-        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
         "make the findings key the session-KV key itself, which every route takes. "
         "NOISY by construction against the listener-start row, which holds that the findings key "
         "in the listener's environment is not the session-KV key",
@@ -6053,7 +6083,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('    Route("PUT", ("publication", None), body=True),\n)',
          '    Route("PUT", ("publication", None), body=True),\n    Route("DELETE", (None,)),\n)'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "add a delete of one finding to the listener's allowlist, a route Session KV does not "
         "declare -- the allowlist is then wider than the findings routes",
     ),
@@ -6062,7 +6092,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('            return route, family.prefix + "".join("/" + segment for segment in segments), family\n',
          '            return route, raw_path.decode("ascii").split("?", 1)[0], family\n'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "forward the path as the caller wrote it, since its segments passed the check -- the path "
         "that goes to Session KV is then the caller's text and not one built from the findings prefix",
     ),
@@ -6071,7 +6101,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ('"/v1/events", dependencies=[Depends(verify_events_key)])',
          '"/v1/events", dependencies=[Depends(verify_api_key)])'),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "put the events read under the session-KV check, which every caller on the pod already passes -- "
         "the listener's events key then opens nothing, and the route takes the key that opens every route",
     ),
@@ -6080,7 +6110,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/session_kv_server.py",
         ("    if not findings_key.matches_events(_presented_api_key(authorization, x_api_key), expected):\n",
          "    if not findings_key.matches(_presented_api_key(authorization, x_api_key), expected):\n"),
-        "test_A3_the_findings_key_and_the_events_key_each_open_their_own_routes_alone",
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
         "compare the findings key on the events read, one key for the listener -- the findings key "
         "then reaches a route outside /v1/findings",
     ),
@@ -6088,7 +6118,7 @@ MUTATIONS: list[Mutation] = [
         "A3-events-key-is-the-findings-key",
         "agents/platform/scripts/findings_key.py",
         ('EVENTS_LABEL = b"kube-agents-events-key-v1"', 'EVENTS_LABEL = LABEL'),
-        "test_A3_no_findings_or_events_key_derives_from_an_empty_key",
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
         "derive the events key under the findings label -- the two keys are then one, and each opens "
         "the other's routes",
     ),
@@ -6097,7 +6127,7 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('    if family is EVENTS:\n        return os.environ.get(LISTENER_EVENTS_KEY_ENV, "").strip()\n',
          '    if family is EVENTS:\n        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "forward the events read with the findings key, the one key the listener had -- the findings key "
         "is then sent to a route that is not a findings route",
     ),
@@ -6106,9 +6136,211 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_listener.py",
         ('EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit")),)',
          'EVENTS_ROUTES = (Route("GET", (), query=("since", "since_id", "limit", "cluster")),)'),
-        "test_A3_the_findings_listener_forwards_the_findings_routes_and_the_events_read_alone",
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
         "admit a cluster filter on the events read, which Session KV does not take -- the allowlist is "
         "then wider than the route it fronts",
+    ),
+    Mutation(
+        "A3-record-insert-key-reaches-the-dial",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
+         '"/v1/board/actions", dependencies=[Depends(verify_record_insert_key)])'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "let the record insert key through on the route that moves the autonomy dial -- the key of one "
+        "insert then reaches a second route, and the listener's path check is its only limit",
+    ),
+    Mutation(
+        "A3-record-insert-key-reaches-the-clean-merges-read",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])',
+         '"/v1/post-merge/clean-merges", dependencies=[Depends(verify_record_insert_key)])'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "give the other route under /v1/post-merge the check of the record route, one check for the "
+        "prefix -- the record insert key then reads the clean-merge counts as well",
+    ),
+    Mutation(
+        "A3-record-insert-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)\n',
+         '"/v1/post-merge/records", dependencies=[Depends(verify_findings_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_findings_key)\n'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "put the record insert under the findings check, one derived key for the listener's writes -- "
+        "the findings key then reaches a route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-record-insert-check-takes-the-findings-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("    return findings_key.matches_record_insert(_presented_api_key(authorization, x_api_key), _expected_api_key())\n",
+         "    return findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())\n"),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "compare the findings key in the check of the record insert -- the findings key then writes a "
+        "post-merge record, and the record insert key opens nothing",
+    ),
+    Mutation(
+        "A3-record-insert-check-passes-a-wrong-key",
+        "agents/platform/scripts/session_kv_server.py",
+        ("        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_record_insert_key(authorization, x_api_key):\n",
+         "        if refused.status_code != HTTPStatus.UNAUTHORIZED and not _is_record_insert_key(authorization, x_api_key):\n"),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "join the two conditions of the refusal with `and` in the check of the record insert -- the 401 "
+        "of a wrong key is then never raised again, so a wrong key and no key write a post-merge record",
+    ),
+    Mutation(
+        "A3-record-insert-route-unauthenticated",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/post-merge/records", dependencies=[Depends(verify_record_insert_key)])\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = Depends(verify_record_insert_key)\n',
+         '"/v1/post-merge/records")\n'
+         'def post_post_merge_record(\n'
+         '    request_data: Dict[str, Any], by_record_insert_key: bool = False\n'),
+        "test_A3_the_findings_key_the_events_key_and_the_record_insert_key_each_open_their_own_routes_alone",
+        "drop the key check from the record insert, since the listener checks its caller -- any caller "
+        "on the pod's loopback then writes a post-merge record",
+    ),
+    Mutation(
+        "A3-record-insert-key-is-the-findings-key",
+        "agents/platform/scripts/findings_key.py",
+        ('RECORD_INSERT_LABEL = b"kube-agents-record-insert-key-v1"', 'RECORD_INSERT_LABEL = LABEL'),
+        "test_A3_no_findings_events_or_record_insert_key_derives_from_an_empty_key",
+        "derive the record insert key under the findings label -- the two keys are then one, and each "
+        "opens the other's routes",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-takes-a-delete",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True), Route("DELETE", ()))'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "admit a delete on the record path, so a record can be taken back -- the listener then "
+        "forwards a second method on the path of its one insert",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-takes-a-get",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True), Route("GET", ()))'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "admit a read on the record path, so a caller can see its record -- the family of the one "
+        "insert then has a route that Session KV does not declare",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-record-insert-with-the-findings-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n',
+         '    if family is RECORD_INSERT:\n        return (os.environ.get(LISTENER_KEY_ENV, "") or '
+         'os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "")).strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "forward the record insert with the findings key when the listener has one -- the findings key "
+        "is then sent to a route that is not a findings route",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-has-a-branch-in-front",
+        "agents/platform/scripts/findings_listener.py",
+        ('    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n',
+         '    if family is RECORD_INSERT and os.environ.get(LISTENER_KEY_ENV):\n'
+         '        return os.environ.get(LISTENER_KEY_ENV, "").strip()\n'
+         '    if family is RECORD_INSERT:\n        return os.environ.get(LISTENER_RECORD_INSERT_KEY_ENV, "").strip()\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "put a branch in front of the record insert's own, which takes the findings key when the listener "
+        "has one, and leave the branch of the record insert key as it is -- the record insert then goes "
+        "out with the findings key",
+    ),
+    Mutation(
+        "A3-findings-listener-record-insert-gains-a-delete-later",
+        "agents/platform/scripts/findings_listener.py",
+        ('RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)\n',
+         'RECORD_INSERT_ROUTES = (Route("POST", (), body=True),)\n'
+         'RECORD_INSERT_ROUTES += (Route("DELETE", ()),)\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_the_events_read_and_the_record_insert_alone",
+        "add a delete to the record insert family on a line of its own, behind the assignment that the "
+        "row reads -- the listener then forwards a second method on the path of its one insert",
+    ),
+    Mutation(
+        "A3-record-route-replaces-a-record",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"INSERT OR IGNORE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "',
+         '"INSERT OR REPLACE INTO post_merge_records (url, repo, number, kind, finding_id, project, location, "'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "let the last record of a url stand, so a retry with better fields wins -- a second request "
+        "then replaces the record of a pull request, with what the check wrote on it",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n                row,\n',
+         '                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "\n'
+         '                "ON CONFLICT(url) DO UPDATE SET cluster = excluded.cluster, object = excluded.object",\n'
+         '                row,\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "update the workload of a record that is there, so a wrong first record can be corrected -- a "
+        "second request then points the record of a pull request at another workload",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record-in-a-helper",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n'
+         '                row,\n'
+         '            )\n'
+         '    return {"recorded": cursor.rowcount > 0}\n',
+         '                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",\n'
+         '                row,\n'
+         '            )\n'
+         '            _refresh_record(conn, row)\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         'def _refresh_record(conn, row) -> None:\n'
+         '    statement = "UPDATE " + "post_merge" + "_records SET cluster = ?, object = ? WHERE url = ?"\n'
+         '    conn.execute(statement, (row[7], row[9], row[0]))\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "refresh the workload of a record in a helper that the handler calls with its connection, behind "
+        "the insert -- a second request then points the record of a pull request at another workload, "
+        "and the handler itself still holds one INSERT OR IGNORE (the helper builds the table name, so "
+        "only the use of the connection shows it)",
+    ),
+    Mutation(
+        "A3-record-route-updates-a-record-through-the-cursor",
+        "agents/platform/scripts/session_kv_server.py",
+        ('                row,\n'
+         '            )\n'
+         '    return {"recorded": cursor.rowcount > 0}\n',
+         '                row,\n'
+         '            )\n'
+         '        _refresh_record(cursor, row)\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         'def _refresh_record(cursor, row) -> None:\n'
+         '    with cursor.connection:\n'
+         '        cursor.connection.execute(\n'
+         '            \'UPDATE "post_merge_records" SET origin = ?, task_id = ? WHERE url = ?\', (row[11], row[14], row[0])\n'
+         '        )\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "refresh the origin and the task of a record in a helper that gets the cursor, with the table "
+        "name in quotes -- a second request then changes a record that is there, the handler never "
+        "names its connection again, and a search for the plain table name finds no update",
+    ),
+    Mutation(
+        "A3-record-route-gains-a-delete",
+        "agents/platform/scripts/session_kv_server.py",
+        ('@app.get("/v1/proposals/opened/counts", dependencies=[Depends(verify_api_key)])\n',
+         '@app.delete("/v1/post-merge/records", dependencies=[Depends(verify_api_key)])\n'
+         'def delete_post_merge_record(url: str) -> Dict[str, bool]:\n'
+         '    with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=ORIGIN_DB_TIMEOUT_SECONDS)) as conn:\n'
+         '        with conn:\n'
+         '            cursor = conn.execute("DELETE FROM post_merge_records WHERE url = ?", (url,))\n'
+         '    return {"recorded": cursor.rowcount > 0}\n'
+         '\n'
+         '\n'
+         '@app.get("/v1/proposals/opened/counts", dependencies=[Depends(verify_api_key)])\n'),
+        "test_A3_the_record_route_of_session_kv_only_inserts",
+        "add a delete of one record on the record path, behind the session-KV key, for a cleanup job -- "
+        "the path of the one insert then has a method that removes a record",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -10689,6 +10921,14 @@ Mutation(
         "spec.deployment.env can then set the key the listener forwards the events read with",
     ),
     Mutation(
+        "C1-findings-listener-record-insert-key-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerEventsKeyEnv,\n\tfindingsListenerRecordInsertKeyEnv,\n", "\tfindingsListenerEventsKeyEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the record insert key's name off the reserved list since the listener's start sets it -- "
+        "spec.deployment.env can then set the key the listener forwards the record insert with",
+    ),
+    Mutation(
         "C1-findings-listener-session-kv-address-from-env",
         "agents/platform/scripts/findings_listener.py",
         ('SESSION_KV_URL = "http://127.0.0.1:8699"\n',
@@ -10722,6 +10962,14 @@ Mutation(
         "test_C1_the_findings_listener_starts_without_the_session_kv_key",
         "leave the events key out of the listener's environment, the findings routes being all it "
         "forwarded before -- the events read then has no key, or one the container set",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-without-the-record-insert-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    child[LISTENER_RECORD_INSERT_KEY_ENV] = derive_record_insert(session_kv_key)\n", ""),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "leave the record insert key out of the listener's environment, nothing calling the insert yet -- "
+        "the record insert then has no key, or one the container set",
     ),
     Mutation(
         "C1-findings-listener-environment-for-an-empty-key",
@@ -10931,6 +11179,73 @@ Mutation(
         "test_C_every_profile_parents_child_meets_the_parent_scope_rule",
         "delegateEntryCheck stops running profileChildRefusal: no profile "
         "parent's child is held to its parent's scope",
+    ),
+    Mutation(
+        "C-triage-terms-policy-rule-dropped",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            '    - expression: "variables.newTriageTerms == variables.oldTriageTerms"',
+            '    - expression: "true"',
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the builtin admission policy stops refusing a writer's triage-terms "
+        "annotation, so anyone who may update a schedule sets a built-in's "
+        "triage terms until the operator's next pass (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-reasserted",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\t\treturn has && terms == row.TriageTerms.annotation()",
+            "\t\treturn true",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the operator stops comparing a row's triage-terms annotation, so an "
+        "edited one is never put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-absent-reads-as-empty",
+        "k8s-operator/config/admission/agentschedule-builtin-policy.yaml",
+        (
+            "        object.metadata.annotations[variables.triageTermsKey] : null\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : null",
+            "        object.metadata.annotations[variables.triageTermsKey] : ''\n"
+            "    - name: oldTriageTerms\n"
+            "      expression: >-\n"
+            "        request.operation == 'UPDATE' && has(oldObject.metadata.annotations) &&\n"
+            "        variables.triageTermsKey in oldObject.metadata.annotations ?\n"
+            "        oldObject.metadata.annotations[variables.triageTermsKey] : ''",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the policy reads an absent triage-terms annotation as an empty one, "
+        "on both sides, so a writer may add an empty annotation (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-edit-queues-no-pass",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        (
+            "onboardingScheduleStatusChanged(), builtinAnnotationsChanged())))",
+            "onboardingScheduleStatusChanged())))",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the PlatformAgent's schedule watch drops the triage-terms predicate, "
+        "so an edited annotation, which bumps no generation, waits for an "
+        "unrelated pass to be put back (#10779)",
+    ),
+    Mutation(
+        "C-triage-terms-not-an-owned-annotation",
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        (
+            "\tbuiltinStoredReportAnnotation,\n\tbuiltinTriageTermsAnnotation,\n}",
+            "\tbuiltinStoredReportAnnotation,\n}",
+        ),
+        "test_C_triage_terms_are_the_operators",
+        "the owned-annotations predicate stops watching the triage terms, so "
+        "an edit to them waits for an unrelated pass to be put back (#10779)",
     ),
     Mutation(
         "C-canary-report-no-schedule-check",

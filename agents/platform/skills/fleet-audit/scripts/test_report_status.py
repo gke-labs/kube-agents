@@ -98,6 +98,15 @@ class TestProjection(ReportStatusTestCase):
         self.assertIsNone(latest["prs_opened"])
         self.assertEqual(stream["repos"][REPO]["runs"], ["20260801T093000.000000Z.json"])
 
+    def test_a_helper_runs_printed_lines_are_not_projected(self):
+        # A helper script's run record keeps what it printed (the weekday
+        # recap's lines: workload names and event text from the cluster). A
+        # status read carries the run's outcome, never that text.
+        self.write_latest(lines=["a recap line naming a workload", ""], outcome="ok")
+        latest = self.project()["streams"][AUDIT]["repos"][REPO]["latest"]
+        self.assertNotIn("lines", latest)
+        self.assertEqual(latest["outcome"], "ok")
+
     def test_the_phase_timers_are_projected_and_a_missing_timer_reads_null(self):
         self.write_latest(inspect_s=812.4, publish_s=21.0)
         latest = self.project()["streams"][AUDIT]["repos"][REPO]["latest"]

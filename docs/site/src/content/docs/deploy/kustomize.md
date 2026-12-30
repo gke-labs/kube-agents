@@ -65,8 +65,10 @@ The exposed ports:
 
 Each is built and applied on its own; there is no aggregate kustomization over
 `config/integrations/`, because every one of them needs `envsubst` over the built
-output before it can be applied — each carries its image as a `${…}` variable so
-a mirrored install can redirect it, and most need other substitutions besides.
+output before it can be applied — each carries its image as a `${…}` variable
+(so a mirrored install can redirect published images, and `inference-replay`
+takes a locally built image rather than one mirrored by `make mirror-images`),
+and most need other substitutions besides.
 
 These copies are the **development path**: a stock install gets the same
 components rendered by the [`kube-agents` Helm chart](https://github.com/gke-labs/kube-agents/tree/main/charts/kube-agents)
@@ -80,6 +82,6 @@ from `k8s-operator/`:
 make deploy IMG=<registry>/k8s-operator:$(git rev-parse HEAD)   # operator; refuses a floating tag; also applies config/profiles
 make deploy-litellm             # inference gateway
 make deploy-github VERSION=<release tag>   # Minty; refuses a floating tag
-make deploy-inference-replay    # replay proxy
+make deploy-inference-replay REPLAY_IMAGE=<registry>/replay-proxy:<tag>    # replay proxy (build locally from examples/inference-replay/)
 make deploy-hindsight           # memory store
 ```

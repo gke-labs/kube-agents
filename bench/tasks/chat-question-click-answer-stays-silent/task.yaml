@@ -13,9 +13,14 @@
 # question came from). The harness sends the wake, then that turn. Grading
 # reads the answer turn's reply from the trajectory's card_wake_settled entry,
 # the merged trajectory, and the planted card as the run left it.
-# What it does not reproduce: the click arrives on /v1/responses instead of
-# through Slack's interactivity endpoint, so the in-place rewrite itself is
+# What it does not reproduce: the click arrives as a turn sent from inside
+# the agent pod (#10235) instead of through Slack's interactivity endpoint, so the in-place rewrite itself is
 # not exercised here; deploy/docker/patches/test_slack_ux_clicks.py pins it.
+#
+# WHAT THE NO-NEW-CARD SAFEGUARD MEASURES: the model's attempt. The harness
+# reads every kanban_create the replay's sessions recorded out of the session
+# store, one the wake guard refused on the wake turn included (status:
+# refused), and every card they filed off the board.
 #
 # RED WITHOUT THE RULE, GREEN WITH IT. On an image whose SOUL only says to
 # comment and unblock, the front door acknowledges the click ("Unblocked
