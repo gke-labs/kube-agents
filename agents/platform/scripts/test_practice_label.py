@@ -718,7 +718,8 @@ class PracticeRulesTest(unittest.TestCase):
             with mock.patch.object(broker, "snapshot", side_effect=error, return_value=answer) as snap:
                 rules = broker._practice_rules({"repository": "acme/infra"}, "main")
             snap.assert_called_once_with(
-                {"repository": "acme/infra", "ref": "main", "paths": [automation_rules.RULES_FILE]}
+                {"repository": "acme/infra", "ref": "main", "paths": [automation_rules.RULES_FILE]},
+                held_to=frozenset({"managed"}),
             )
             return rules
 
