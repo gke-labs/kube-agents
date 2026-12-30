@@ -1725,6 +1725,22 @@ func TestSafeSandboxEnvOverridesPassesWorkloadDedupWindow(t *testing.T) {
 	}
 }
 
+func TestSafeSandboxEnvOverridesPassesKanbanAdmissionMemoryLimitMiB(t *testing.T) {
+	// Installs on cgroup v1 (such as GKE Sandbox) opt in to drain-headroom
+	// burst by setting the container's real hard memory limit in MiB here.
+	got := safeSandboxEnvOverrides([]corev1.EnvVar{{Name: "KANBAN_ADMISSION_MEMORY_LIMIT_MIB", Value: "8192"}})
+	if len(got) != 1 || got[0].Name != "KANBAN_ADMISSION_MEMORY_LIMIT_MIB" || got[0].Value != "8192" {
+		t.Errorf("expected KANBAN_ADMISSION_MEMORY_LIMIT_MIB=8192 to pass, got %#v", got)
+	}
+	got = safeSandboxEnvOverrides([]corev1.EnvVar{{
+		Name:      "KANBAN_ADMISSION_MEMORY_LIMIT_MIB",
+		ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{Resource: "limits.memory"}},
+	}})
+	if len(got) != 0 {
+		t.Errorf("a ValueFrom KANBAN_ADMISSION_MEMORY_LIMIT_MIB must not pass, got %#v", got)
+	}
+}
+
 func TestSafeSandboxEnvOverridesPassesRosterSummaryThreshold(t *testing.T) {
 	// agent_roster.py reads the threshold from the agent container's own
 	// environment (and the router MCP child's, through the chat config's env

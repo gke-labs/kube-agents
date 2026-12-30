@@ -720,6 +720,17 @@ it is told it is throttled. The budget is the request, not the limit, because th
 pod under node pressure once its working set passes the request. Under GKE Sandbox the limit the container can read is the sandbox's, not the
 cgroup's, so Hermes' own `/proc/meminfo` guard never fires there.
 
+One narrow exception breaks parent-waits-on-child deadlocks on Burstable pods. It fires when a
+running coordinator waits on unsettled children and the hard limit still has 512 MiB free below 75%.
+In that state, a tick may borrow at most one drain slot, launching only an ungated child of a
+waiting coordinator.
+
+The hard limit comes from cgroup v2 (`memory.max`) or an explicit `KANBAN_ADMISSION_MEMORY_LIMIT_MIB`
+literal in `spec.deployment.env`. This trades eviction risk above the memory request (up to 75% of
+the limit minus 512 MiB) against deadlock. Cgroup v1 `memory.limit_in_bytes` is never read because
+GKE Sandbox reports 10.25 GiB of sandbox virtual memory there. Guaranteed QoS pods
+(`limit == request`) never trigger drain burst.
+
 Unset, `memoryBudgetMiB` is the agent container's memory request in MiB (`spec.deployment.resources`,
 `4096` at the default `4Gi`), so raising the request raises the budget. `workerRssCapMiB` (`1536`)
 stops a running worker whose process tree passes it and blocks its card the same way.

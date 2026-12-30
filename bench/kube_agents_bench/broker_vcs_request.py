@@ -258,6 +258,10 @@ def take_reading(kubectl: Kubectl, base: list[str], timeout: float) -> Reading:
             reading.pods[key] = name
     if not items:
         reading.gaps.append(f"no pod carries {POD_SELECTOR}: the broker has no pod to read")
+    elif not reading.pods and not reading.gaps:
+        # Every listed pod had ended: nothing was read, which is no reading of
+        # a count of zero.
+        reading.gaps.append(f"no running pod carries {POD_SELECTOR}: every listed pod has ended")
     return reading
 
 

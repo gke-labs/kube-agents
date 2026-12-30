@@ -1223,7 +1223,11 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #   automerge_switch.py    the autonomy dial's per-kind switch: the rules-file pull
 #                          request that turns auto-merge on or off for a kind of
 #                          fix in one repository; imports automation_rules,
+#                          automerge_blockers, automerge_switch_proposal,
 #                          post_merge_stepdown, kubeagents_switches and vcs_client
+#   automerge_switch_proposal.py  what that pull request is: its branch name, its
+#                          texts and its edit of the rules file; imports
+#                          automation_rules
 #   post_merge_offer.py    opens the draft rules-file pull request that offers
 #                          auto-merge for a kind of fix; imports post_merge_stepdown,
 #                          repo_ref and clean_merges, whose thresholds it states
@@ -1345,6 +1349,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/post_merge_stepdown.py \
      agents/platform/scripts/automerge_blockers.py \
      agents/platform/scripts/automerge_switch.py \
+     agents/platform/scripts/automerge_switch_proposal.py \
      agents/platform/scripts/post_merge_offer.py \
      agents/platform/scripts/clean_merges.py \
      agents/platform/scripts/collector_run.py \
