@@ -186,7 +186,10 @@ var reportSeedGrantedConditionReasons = []string{
 }
 
 var (
-	reportSeedNoncePattern  = regexp.MustCompile(`^[a-z0-9]{8,32}$`)
+	reportSeedNoncePattern = regexp.MustCompile(`^[a-z0-9]{8,32}$`)
+	// reportSeedStreamPattern is the report store's stream id grammar. It
+	// also bounds the stream's length, which a refusal message quotes.
+	reportSeedStreamPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	reportSeedDigestPattern = regexp.MustCompile(`^state-seed=([0-9a-f]{64}) report-seed=([0-9a-f]{64}) ledger=(\d+)@(\d+) guards=(\d+)@(\d+) report=(\d+)@(\d+)$`)
 	reportSeedImageDigest   = regexp.MustCompile(`@(sha256:[0-9a-f]{64})$`)
 )
@@ -210,12 +213,12 @@ type reportSeedRequest struct {
 }
 
 // parseReportSeedRequest splits the annotation's value. ok is false when the
-// value is not "<stream>@<nonce>" with a well-formed nonce; the stream is
-// checked by the caller, so that a well-formed request for another stream can
-// be refused and recorded.
+// value is not "<stream>@<nonce>" with a well-formed stream id and nonce.
+// Which stream it names is checked by the caller, so that a well-formed
+// request for another stream can be refused and recorded.
 func parseReportSeedRequest(value string) (reportSeedRequest, bool) {
 	stream, nonce, found := strings.Cut(value, "@")
-	if !found || stream == "" || strings.Contains(nonce, "@") || !reportSeedNoncePattern.MatchString(nonce) {
+	if !found || !reportSeedStreamPattern.MatchString(stream) || strings.Contains(nonce, "@") || !reportSeedNoncePattern.MatchString(nonce) {
 		return reportSeedRequest{}, false
 	}
 	return reportSeedRequest{stream: stream, nonce: nonce}, true
@@ -345,8 +348,6 @@ func buildReportSeedHashNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netwo
 	return np
 }
 
-// buildReportSeedClone is the CSI clone of the sandbox's data claim: the
-// source's class, volume mode and size, ReadWriteOnce.
 // reportSeedZoneAffinity holds a pod to one zone by the well-known zone label,
 // which every Kubernetes node carries in a zonal cluster and Autopilot admits
 // in node affinity.
@@ -358,6 +359,8 @@ func reportSeedZoneAffinity(zone string) *corev1.Affinity {
 	}}
 }
 
+// buildReportSeedClone is the CSI clone of the sandbox's data claim: the
+// source's class, volume mode and size, ReadWriteOnce.
 func buildReportSeedClone(agent *agentv1alpha1.PlatformAgent, source *corev1.PersistentVolumeClaim, size resource.Quantity, nonce string) *corev1.PersistentVolumeClaim {
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -575,7 +578,7 @@ func (r *PlatformAgentReconciler) pendingReportSeedRequest(agent *agentv1alpha1.
 			Type:    reportSeedGrantedConditionType,
 			Status:  metav1.ConditionFalse,
 			Reason:  reportSeedReasonRequestInvalid,
-			Message: "the " + reportSeedRequestAnnotation + " annotation is not <stream>@<nonce> with a nonce of 8 to 32 lowercase letters and digits",
+			Message: "the " + reportSeedRequestAnnotation + " annotation is not <stream>@<nonce> with a stream id of up to 63 lowercase letters, digits and inner hyphens and a nonce of 8 to 32 lowercase letters and digits",
 		}
 		if existing := meta.FindStatusCondition(agent.Status.Conditions, reportSeedGrantedConditionType); existing != nil &&
 			existing.Status == cond.Status && existing.Reason == cond.Reason && existing.Message == cond.Message {
@@ -1057,8 +1060,8 @@ func (r *PlatformAgentReconciler) setReportSeedCondition(ctx context.Context, ag
 	return nil
 }
 
-// cleanupReportSeedHash deletes the hash pod and its policy when this
-// PlatformAgent controls them.
+// cleanupReportSeedHash deletes the hash pod, its policy and the clone when
+// this PlatformAgent controls them, then forgets the hash record.
 func (r *PlatformAgentReconciler) cleanupReportSeedHash(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	key := types.NamespacedName{Namespace: agent.Namespace, Name: reportSeedHashName(agent)}
 	pod := &corev1.Pod{}
@@ -1102,6 +1105,9 @@ func (r *PlatformAgentReconciler) cleanupReportSeedHash(ctx context.Context, age
 			return err
 		}
 	}
+	// With the pod and clone gone the record has nothing left to vouch for;
+	// kept, it would name an earlier request to a later one.
+	r.reportSeedHashPods.Delete(agent.UID)
 	return nil
 }
 

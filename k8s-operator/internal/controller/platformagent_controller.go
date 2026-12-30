@@ -2589,6 +2589,8 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		r.forgetDataVolumeExpansion(agent)
 		r.forgetA2AGatewayLease(agent)
 		r.forgetForeignTemplateFields(agent)
+		r.reportSeedHashPods.Delete(agent.UID)
+		r.reportSeedHandledPruned.Delete(agent.UID)
 		controllerutil.RemoveFinalizer(agent, platformAgentFinalizer)
 		if err := r.Update(ctx, agent); err != nil {
 			return ctrl.Result{}, err

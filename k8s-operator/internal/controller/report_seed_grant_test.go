@@ -370,13 +370,37 @@ func TestReportSeedGrantRefusesAnotherStream(t *testing.T) {
 }
 
 func TestReportSeedGrantRefusesAMalformedRequest(t *testing.T) {
-	for _, value := range []string{"upgrade-retrospective", "upgrade-retrospective@short", "upgrade-retrospective@UPPERCASE1", "upgrade-retrospective@" + seedTestNonce + "@x", "@" + seedTestNonce} {
+	for _, value := range []string{"upgrade-retrospective", "upgrade-retrospective@short", "upgrade-retrospective@UPPERCASE1", "upgrade-retrospective@" + seedTestNonce + "@x", "@" + seedTestNonce,
+		// The stream is held to the store's id grammar, which bounds it: an
+		// unbounded one would be quoted into a condition message over the
+		// CRD's limit, and every status write on the CR would fail.
+		strings.Repeat("a", 40000) + "@" + seedTestNonce, strings.Repeat("a", 64) + "@" + seedTestNonce,
+		"Upgrade-retrospective@" + seedTestNonce, "upgrade-retrospective-@" + seedTestNonce, "-upgrade@" + seedTestNonce, "upgrade retrospective@" + seedTestNonce} {
 		f := newSeedFixture(t, seedAgent(value), seedClaim(corev1.ReadWriteOnce), seedSandboxPod())
 		f.pass()
 		f.wantRefused(reportSeedReasonRequestInvalid)
 		if f.agent.Status.ReportSeedHandledNonce != "" {
 			t.Errorf("%q: a nonce was recorded", value)
 		}
+		if c := f.condition(); c != nil && len(c.Message) > 1024 {
+			t.Errorf("%d-byte value: the refusal message is %d bytes", len(value), len(c.Message))
+		}
+	}
+}
+
+// The longest stream id the grammar admits is a well-formed request for
+// another stream: refused as not mintable, its nonce recorded, its stream
+// quoted in a message the CRD's limit holds.
+func TestReportSeedGrantRefusesTheLongestOtherStream(t *testing.T) {
+	stream := strings.Repeat("a", 63)
+	f := newSeedFixture(t, seedAgent(stream+"@"+seedTestNonce), seedClaim(corev1.ReadWriteOnce), seedSandboxPod())
+	f.pass()
+	f.wantRefused(reportSeedReasonStreamNotMintable)
+	if f.agent.Status.ReportSeedHandledNonce != seedTestNonce {
+		t.Error("the refused request's nonce was not recorded")
+	}
+	if c := f.condition(); c == nil || !strings.Contains(c.Message, stream) || len(c.Message) > 1024 {
+		t.Errorf("condition = %+v, want a short message naming the stream", c)
 	}
 }
 
@@ -1625,6 +1649,76 @@ func (f *seedFixture) withdraw() {
 	delete(f.agent.Annotations, reportSeedRequestAnnotation)
 	if err := f.cl.Update(context.Background(), f.agent); err != nil {
 		f.t.Fatal(err)
+	}
+}
+
+// The hash record goes with the pod and clone it vouched for: a later
+// request withdrawn before it has a record of its own is not told it was
+// the earlier one.
+func TestReportSeedGrantForgetsTheHashRecord(t *testing.T) {
+	f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+	f.pass()
+	f.finishHash(corev1.PodSucceeded, 0, seedTestValidLine)
+	f.pass()
+	if c := f.condition(); c == nil || c.Reason != reportSeedReasonGranted {
+		t.Fatalf("condition = %+v, want Granted", c)
+	}
+	if _, ok := f.r.reportSeedHashPods.Load(f.agent.UID); ok {
+		t.Fatal("the hash record outlived the request it was for")
+	}
+	// A clone left at the name holds the next request at "removing a clone"
+	// before it creates anything of its own.
+	leftover := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "pa-report-seed-clone", Namespace: "ns",
+		Labels:          map[string]string{reportSeedCloneLabel: "pa"},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: agentv1alpha1.GroupVersion.String(), Kind: "PlatformAgent", Name: "pa", UID: "pa-uid", Controller: ptr.To(true)}},
+	}}
+	if err := f.cl.Create(context.Background(), leftover); err != nil {
+		t.Fatal(err)
+	}
+	const next = "next5678wxyz"
+	f.reload()
+	f.agent.Annotations = map[string]string{reportSeedRequestAnnotation: "upgrade-retrospective@" + next}
+	if err := f.cl.Update(context.Background(), f.agent); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	if c := f.condition(); c == nil || c.Reason != reportSeedReasonHashing || !strings.Contains(c.Message, next) {
+		t.Fatalf("condition = %+v, want Hashing for the next request", c)
+	}
+	f.withdraw()
+	f.pass()
+	c := f.condition()
+	if c == nil || c.Reason != reportSeedReasonRequestWithdrawn || strings.Contains(c.Message, seedTestNonce) {
+		t.Fatalf("condition = %+v, want RequestWithdrawn not naming the earlier request", c)
+	}
+}
+
+// Deleting the PlatformAgent forgets its hash record and pruned nonce.
+func TestHandleDeletionForgetsTheReportSeedRecords(t *testing.T) {
+	scheme := setupScheme()
+	agent := a2aTestAgent()
+	agent.Finalizers = []string{platformAgentFinalizer}
+	now := metav1.Now()
+	agent.DeletionTimestamp = &now
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent.DeepCopy()).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	ctx := context.Background()
+	current := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: agent.Name}, current); err != nil {
+		t.Fatal(err)
+	}
+	r.reportSeedHashPods.Store(current.UID, reportSeedHashRecord{nonce: seedTestNonce})
+	r.reportSeedHandledPruned.Store(current.UID, seedTestNonce)
+	if _, err := r.handleDeletion(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.reportSeedHashPods.Load(current.UID); ok {
+		t.Error("the hash record outlived the PlatformAgent")
+	}
+	if _, ok := r.reportSeedHandledPruned.Load(current.UID); ok {
+		t.Error("the pruned nonce outlived the PlatformAgent")
 	}
 }
 
