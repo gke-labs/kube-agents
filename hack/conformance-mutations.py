@@ -7151,6 +7151,37 @@ Mutation(
         "authenticates as triage-watchers",
     ),
     Mutation(
+        "C1-alert-webhook-bus-token-projected-beside-the-watchers-token",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-triage-watchers.yaml",
+        ("                  audience: a2a-bus-agent-api-auth\n"
+         "                  expirationSeconds: 3600\n"
+         "                  path: token\n",
+         "                  audience: a2a-bus-agent-api-auth\n"
+         "                  expirationSeconds: 3600\n"
+         "                  path: token\n"
+         "              - serviceAccountToken:\n"
+         "                  audience: a2a-bus-alert-webhook\n"
+         "                  expirationSeconds: 3600\n"
+         "                  path: alert-webhook-token\n"),
+        "test_C1_no_rendered_object_projects_the_alert_webhook_bus_audience",
+        "project the alert-webhook bus audience as a second source of the "
+        "watchers' token volume so an alert door in agent-api-auth can submit -- "
+        "a watcher process in that container then reads a token that "
+        "authenticates as alert-webhook",
+    ),
+    Mutation(
+        "C1-alert-webhook-bus-audience-on-the-chat-token",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("                  audience: kubeagents-credential-proxy-chat\n",
+         "                  audience: a2a-bus-alert-webhook\n"),
+        "test_C1_no_rendered_object_projects_the_alert_webhook_bus_audience",
+        "project the alert-webhook bus audience on the Hermes container's token "
+        "to reuse a volume -- with the callout accepting that audience, the "
+        "model's container then authenticates as alert-webhook. NOISY by "
+        "construction against D4's broker-token row, which pins that volume's "
+        "audience",
+    ),
+    Mutation(
         "C1-rendered-role-grants-token-create",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",

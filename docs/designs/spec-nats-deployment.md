@@ -1633,13 +1633,18 @@ such as a GitOps overlay, is outside that check. On those terms it is a boundary
 the containers of one pod, which the paragraph above says a bus-audience token cannot be,
 and it holds only while every one of them does. The operator reserves `a2a-bus-agent-api-auth`, for the gateway's `agent-api-auth`
 container, in the same two layers as `a2a-bus`. The operator projects it into
-`agent-api-auth`, sets it as the callout's extra audience and maps it to `triage-watchers`
+`agent-api-auth`, sets it as an extra audience of the callout and maps it to `triage-watchers`
 (the event watcher's and the drift detector's triage submissions, and nothing else) only
-with `spec.harness.tuning.triage.watcherSubmit` on. `triage-watchers` is in APP and the
+with `spec.harness.tuning.triage.watcherSubmit` on. A second extra audience,
+`a2a-bus-alert-webhook`, is reserved in the same two layers. With the same switch on, the
+callout accepts it, and the operator maps it, on the gateway pod's ServiceAccount, to
+`alert-webhook` (submissions on the trigger source `alert-webhook`, and nothing else). The
+operator projects that audience into no container, and the conformance suite checks on the
+golden renders it walks that no object projects it. Both principals are in APP and the
 gateway serves the trigger ingress in TRUSTED, so the switch also adds a stream export and
-import for each of its two submit subjects from APP to TRUSTED and each of its two reply
+import for each of their three submit subjects from APP to TRUSTED and each of their three reply
 namespaces back, the verifier's `a2a.cap.verify.*` / `a2a.cap.reply.>` pattern, and denies
-all four to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
+all six to `web`, whose `a2a.>` would otherwise read them in APP. No other trigger subject
 crosses accounts.
 
 The callout service runs in its own `AUTH` account - not `$SYS`, despite subscribing to

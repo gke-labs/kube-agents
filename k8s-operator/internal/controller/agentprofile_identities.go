@@ -217,8 +217,9 @@ func resolveAgentProfileIdentities(agent *agentv1alpha1.PlatformAgent, profiles 
 	mapKeys := map[string]string{}
 	for _, id := range mappedIdentities(agent) {
 		// A ServiceAccount with an entry for an extra audience also holds
-		// one for the bus audience (triageWatchersIdentity beside
-		// agentIdentity), the key a profile would collide on, so the first
+		// one for the bus audience (triageWatchersIdentity and
+		// alertWebhookIdentity beside agentIdentity), the key a profile
+		// would collide on, so the first
 		// entry's user is the one a refusal names.
 		if _, held := mapKeys[id.serviceAccount]; !held {
 			mapKeys[id.serviceAccount] = id.user

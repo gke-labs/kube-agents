@@ -490,11 +490,19 @@ SOURCES: dict[str, Source] = {
     # platformagent-tagged.yaml with spec.harness.tuning.triage.watcherSubmit
     # on: the one render that projects the agent-api-auth bus audience, so
     # the rows on who holds it compare something. The anchors are that
-    # projection and its user in the identity map.
+    # projection and its user in the identity map, and the alert-webhook
+    # audience's map entry and the callout's acceptance of it: without them
+    # the row on no object projecting that audience compares nothing.
     "golden_triage_watchers": Source(
         "k8s-operator/internal/testing/testdata/platform/expected/"
         "platformagent-triage-watchers.yaml",
-        ("audience: a2a-bus-agent-api-auth", '"user": "triage-watchers"'),
+        (
+            "audience: a2a-bus-agent-api-auth",
+            '"user": "triage-watchers"',
+            '"audience": "a2a-bus-alert-webhook"',
+            '"user": "alert-webhook"',
+            "value: a2a-bus-agent-api-auth,a2a-bus-alert-webhook",
+        ),
     ),
     # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
     # test that wants it reads it by name. The anchors are the server's Secret

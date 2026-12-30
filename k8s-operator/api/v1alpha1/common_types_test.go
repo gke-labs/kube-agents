@@ -279,6 +279,9 @@ func TestBusCredentialRoutes(t *testing.T) {
 	if A2AAgentAPIAuthBusTokenAudience != "a2a-bus-agent-api-auth" {
 		t.Fatalf("A2AAgentAPIAuthBusTokenAudience = %q, want a2a-bus-agent-api-auth", A2AAgentAPIAuthBusTokenAudience)
 	}
+	if A2AAlertWebhookBusTokenAudience != "a2a-bus-alert-webhook" {
+		t.Fatalf("A2AAlertWebhookBusTokenAudience = %q, want a2a-bus-alert-webhook", A2AAlertWebhookBusTokenAudience)
+	}
 	if WatcherTokenVolumeName != "watcher-credential-proxy-token" {
 		t.Fatalf("WatcherTokenVolumeName = %q, want watcher-credential-proxy-token", WatcherTokenVolumeName)
 	}
@@ -306,6 +309,12 @@ func TestBusCredentialRoutes(t *testing.T) {
 			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
 			tokenFor("a2a-bus-agent-api-auth"))},
 			[]BusCredentialRoute{{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: 1}}},
+		{"the alert-webhook bus audience under another name", corev1.Volume{Name: "innocuous-cache", VolumeSource: projected(tokenFor("a2a-bus-alert-webhook"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteAlertWebhookAudience, Source: 0}}},
+		{"the alert-webhook bus audience behind a configMap source", corev1.Volume{Name: "bundle", VolumeSource: projected(
+			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
+			tokenFor("a2a-bus-alert-webhook"))},
+			[]BusCredentialRoute{{Kind: BusCredentialRouteAlertWebhookAudience, Source: 1}}},
 		{"bus audience behind a configMap source", corev1.Volume{Name: "bundle", VolumeSource: projected(
 			corev1.VolumeProjection{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "ca"}}},
 			tokenFor("a2a-bus"))},

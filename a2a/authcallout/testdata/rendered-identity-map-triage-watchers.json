@@ -1,5 +1,5 @@
 {
-  "version": "2fdc1622b5c0ba1f",
+  "version": "7cf93324330adaef",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -156,6 +156,20 @@
         "subscribe": [
           "a2a.trigger.reply.event-watcher.>",
           "a2a.trigger.reply.drift-detector.>"
+        ]
+      }
+    },
+    {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-gateway-agent",
+      "audience": "a2a-bus-alert-webhook",
+      "user": "alert-webhook",
+      "account": "APP",
+      "grants": {
+        "publish": [
+          "a2a.trigger.alert-webhook.submit"
+        ],
+        "subscribe": [
+          "a2a.trigger.reply.alert-webhook.>"
         ]
       }
     },

@@ -1727,8 +1727,10 @@ platformAgent:
       # renders the triage AgentProfile those runs go to: the cluster profile's
       # persona and images (profiles.cluster), the unattended tier only, and
       # taking runs from those two watchers alone. The watchers in this release
-      # don't submit yet. Turned on against a PlatformAgent CRD that predates
-      # the field the chart fails; apply crds/ first (upgrade.sh does).
+      # don't submit yet. It also gives the trigger source alert-webhook a bus
+      # principal of its own, with its own token audience; nothing submits
+      # under it in this release. Turned on against a PlatformAgent CRD that
+      # predates the field the chart fails; apply crds/ first (upgrade.sh does).
       # triage:
       #   watcherSubmit: true
       # admission is the memory admission the kanban dispatcher applies to its

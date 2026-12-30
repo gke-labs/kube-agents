@@ -91,8 +91,8 @@ func TestTheTriageWatcherSubmitSwitchOffRendersNothing(t *testing.T) {
 			t.Errorf("%s: the map carries an audience entry or key: %v", name, entries)
 		}
 		for _, id := range a2aIdentities(agent) {
-			if id.user == a2aTriageWatchersUser {
-				t.Errorf("%s: %s is a principal with the switch off", name, a2aTriageWatchersUser)
+			if id.user == a2aTriageWatchersUser || id.user == a2aAlertWebhookUser {
+				t.Errorf("%s: %s is a principal with the switch off", name, id.user)
 			}
 		}
 		callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
@@ -127,20 +127,21 @@ func TestTheTriageWatcherSubmitSwitchOffRendersNothing(t *testing.T) {
 	}
 }
 
-// With the switch on, the map holds one entry for the agent-api-auth audience:
-// triage-watchers, on the gateway pod's ServiceAccount, in APP, publishing on
-// the two watchers' submit subjects and reading their reply namespaces, and
-// nothing else (no .status or .stop, no chat.notify, no KV, no inbox). The
-// gateway pod's bus-audience entry, the agent, is still there and unchanged.
+// With the switch on, the map holds two entries with an audience, both on the
+// gateway pod's ServiceAccount, in APP. The agent-api-auth audience's is
+// triage-watchers, publishing on the two watchers' submit subjects and
+// reading their reply namespaces. The alert-webhook audience's is
+// alert-webhook, publishing on its one submit subject and reading its one
+// reply namespace. Neither holds anything else (no .status or .stop, no
+// chat.notify, no KV, no inbox), and neither holds a subject of the other.
+// The gateway pod's bus-audience entry, the agent, is still there and
+// unchanged.
 func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	entries, all, _ := triageMapEntries(t, agent)
-	if len(entries) != 1 {
-		t.Fatalf("the map carries %d audience entries, want 1: %v", len(entries), entries)
-	}
-	got := entries[0]
+	gatewayPodSA := a2aServiceAccountName(agent.Namespace, gatewayServiceAccountName(agent))
 	want := a2aAuthMapIdentity{
-		ServiceAccount: a2aServiceAccountName(agent.Namespace, gatewayServiceAccountName(agent)),
+		ServiceAccount: gatewayPodSA,
 		Audience:       agentv1alpha1.A2AAgentAPIAuthBusTokenAudience,
 		User:           "triage-watchers",
 		Account:        a2aAccountApp,
@@ -149,8 +150,31 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 			Subscribe: []string{"a2a.trigger.reply.event-watcher.>", "a2a.trigger.reply.drift-detector.>"},
 		},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("the triage-watchers entry is\n%+v\nwant\n%+v", got, want)
+	wantAlert := a2aAuthMapIdentity{
+		ServiceAccount: gatewayPodSA,
+		Audience:       "a2a-bus-alert-webhook",
+		User:           "alert-webhook",
+		Account:        a2aAccountApp,
+		Grants: a2aAuthMapGrants{
+			Publish:   []string{"a2a.trigger.alert-webhook.submit"},
+			Subscribe: []string{"a2a.trigger.reply.alert-webhook.>"},
+		},
+	}
+	if !reflect.DeepEqual(entries, []a2aAuthMapIdentity{want, wantAlert}) {
+		t.Fatalf("the map's audience entries are\n%+v\nwant\n%+v", entries, []a2aAuthMapIdentity{want, wantAlert})
+	}
+	// Neither principal's grants reach a subject of the other's, as the bus
+	// matches them (a wildcard of one covering a subject of the other
+	// counts).
+	subjectsOf := func(id a2aAuthMapIdentity) []string {
+		return append(slices.Clone(id.Grants.Publish), id.Grants.Subscribe...)
+	}
+	for _, mine := range subjectsOf(want) {
+		for _, theirs := range subjectsOf(wantAlert) {
+			if subjectsOverlap(mine, theirs) {
+				t.Errorf("triage-watchers' %s and alert-webhook's %s overlap", mine, theirs)
+			}
+		}
 	}
 	var agentEntry *a2aAuthMapIdentity
 	for i := range all {
@@ -168,18 +192,27 @@ func TestTheTriageWatchersEntryHoldsTheSubmitGrantsAlone(t *testing.T) {
 			t.Errorf("the switch changes the agent's entry:\n%+v\nwas\n%+v", *agentEntry, id)
 		}
 	}
-	if len(all) != len(offAll)+1 {
-		t.Errorf("the switch adds %d entries, want 1", len(all)-len(offAll))
+	if len(all) != len(offAll)+2 {
+		t.Errorf("the switch adds %d entries, want 2", len(all)-len(offAll))
 	}
 }
 
-// The callout accepts the audience, and the gateway admits the three event
-// kinds and thread delivery from both sources, each env once.
+// The callout accepts the two audiences, one variable with one comma and no
+// space, and the gateway admits the three event kinds and thread delivery
+// from the two watchers' sources, each env once. Each audience is a reserved
+// one: a CR volume that projects it is a bus credential route.
 func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
-	if v, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar); n != 1 || v != "a2a-bus-agent-api-auth" {
-		t.Errorf("callout %s = %q (%d entries), want a2a-bus-agent-api-auth once", a2aCalloutExtraAudiencesEnvVar, v, n)
+	extra, n := triageEnv(callout.Env, a2aCalloutExtraAudiencesEnvVar)
+	if n != 1 || extra != "a2a-bus-agent-api-auth,a2a-bus-alert-webhook" {
+		t.Errorf("callout %s = %q (%d entries), want a2a-bus-agent-api-auth,a2a-bus-alert-webhook once", a2aCalloutExtraAudiencesEnvVar, extra, n)
+	}
+	for _, audience := range strings.Split(extra, ",") {
+		projection := corev1.Volume{Name: "any-name", VolumeSource: busSourceTokenProjection(audience)}
+		if !a2aHasBusCredentialRoute(projection) {
+			t.Errorf("the callout accepts the audience %q, and a CR volume that projects it is not stripped", audience)
+		}
 	}
 	if v, _ := triageEnv(callout.Env, "A2A_TOKEN_AUDIENCE"); v != agentv1alpha1.A2ABusTokenAudience {
 		t.Errorf("callout A2A_TOKEN_AUDIENCE = %q, want the bus audience", v)
@@ -191,6 +224,109 @@ func TestTheTriageWatcherSubmitSwitchConfiguresTheCalloutAndTheGateway(t *testin
 	} {
 		if v, n := triageEnv(gw.Env, env); n != 1 || v != want {
 			t.Errorf("gateway %s = %q (%d entries), want %q once", env, v, n, want)
+		}
+	}
+}
+
+// alertWebhookRenders is every render the switch reaches, as text: the
+// identity map, nats.conf (the account lines and the static users, web's deny
+// among them), each principal's grants and denies, and the three workloads.
+func alertWebhookRenders(t *testing.T, agent *agentv1alpha1.PlatformAgent) map[string]string {
+	t.Helper()
+	_, _, identityMap := triageMapEntries(t, agent)
+	var grants []string
+	for _, id := range a2aIdentities(agent) {
+		for _, list := range [][]string{id.publish, id.subscribe, id.denyPublish, id.denySubscribe} {
+			grants = append(grants, list...)
+		}
+	}
+	asJSON := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("encoding a render: %v", err)
+		}
+		return string(raw)
+	}
+	return map[string]string{
+		"the identity map":           identityMap,
+		"nats.conf":                  renderA2ANATSConf(agent, func(string) string { return "pw" }, a2aTestCalloutKeys(t), nil),
+		"the principals' grant sets": strings.Join(grants, "\n"),
+		"the callout":                asJSON(buildA2ACalloutDeployment(agent, "", 1)),
+		"the A2A gateway":            asJSON(buildA2AGatewayDeployment(agent)),
+		"the gateway pod":            asJSON(renderGatewayPod(agent)),
+	}
+}
+
+// The alert-webhook principal, its audience and its source render only with
+// the switch on. Off, or unset, no render the switch reaches names
+// alert-webhook: no principal, no map entry, no audience on the callout, no
+// grant, no account line, no deny on web, no env. The user, the audience and
+// both subjects all hold that text, so one search covers them. On, the
+// identity map, nats.conf and the grant sets name the two subjects, the map
+// names the user and the audience, and the callout names the audience, so the
+// search above reads the text each is spelled in.
+func TestTheAlertWebhookSourceRendersOnlyWithTheSwitchOn(t *testing.T) {
+	unset := a2aTestAgent()
+	unset.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{}}
+	off := a2aTestAgent()
+	withTriageWatcherSubmit(off, false)
+	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{"unset": unset, "false": off} {
+		for render, text := range alertWebhookRenders(t, agent) {
+			if strings.Contains(text, "alert-webhook") {
+				t.Errorf("%s: %s names alert-webhook with the switch off", name, render)
+			}
+		}
+	}
+	on := alertWebhookRenders(t, triageWatchersTestAgent())
+	for _, render := range []string{"the identity map", "nats.conf", "the principals' grant sets"} {
+		for _, subject := range []string{"a2a.trigger.alert-webhook.submit", "a2a.trigger.reply.alert-webhook.>"} {
+			if !strings.Contains(on[render], subject) {
+				t.Errorf("on: %s lacks %s", render, subject)
+			}
+		}
+	}
+	for render, texts := range map[string][]string{
+		"the identity map": {`"user": "alert-webhook"`, `"audience": "a2a-bus-alert-webhook"`},
+		"the callout":      {"a2a-bus-alert-webhook"},
+	} {
+		for _, text := range texts {
+			if !strings.Contains(on[render], text) {
+				t.Errorf("on: %s lacks %s", render, text)
+			}
+		}
+	}
+}
+
+// The gateway's two trigger lists stay the two watchers'. The alert-webhook
+// principal holds the alert-webhook source, and the gateway admits no event
+// kind of it and takes no thread delivery from it: every admitted kind is a
+// watcher source's, the thread sources are the two watcher sources, and no
+// env of the gateway container names alert-webhook.
+func TestTheGatewayListsDoNotNameTheAlertWebhookSource(t *testing.T) {
+	agent := triageWatchersTestAgent()
+	id := alertWebhookIdentity(agent, agent.Namespace)
+	if !slices.Contains(id.publish, "a2a.trigger.alert-webhook.submit") {
+		t.Fatalf("%s holds no alert-webhook submit grant; this test compares nothing", a2aAlertWebhookUser)
+	}
+	watcherSources := []string{"event-watcher", "drift-detector"}
+	gw := containerByName(t, buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers, "gateway")
+	kinds, n := triageEnv(gw.Env, "A2A_TRIGGER_EVENT_KINDS")
+	if n != 1 {
+		t.Fatalf("the gateway carries A2A_TRIGGER_EVENT_KINDS %d times, want once", n)
+	}
+	for _, kind := range strings.Split(kinds, ",") {
+		if source, _, _ := strings.Cut(kind, "/"); !slices.Contains(watcherSources, source) {
+			t.Errorf("the gateway admits the event kind %q, whose source is not a watcher's", kind)
+		}
+	}
+	threads, n := triageEnv(gw.Env, "A2A_TRIGGER_THREAD_SOURCES")
+	if n != 1 || !slices.Equal(strings.Split(threads, ","), watcherSources) {
+		t.Errorf("gateway A2A_TRIGGER_THREAD_SOURCES = %q (%d entries), want the two watcher sources once", threads, n)
+	}
+	for _, env := range gw.Env {
+		if strings.Contains(env.Name, "alert-webhook") || strings.Contains(env.Value, "alert-webhook") {
+			t.Errorf("the gateway's %s names alert-webhook: %q", env.Name, env.Value)
 		}
 	}
 }
@@ -310,22 +446,33 @@ func TestACRCannotHandTheTriageWatchersTokenToAnotherContainer(t *testing.T) {
 }
 
 // The operator's copy of the callout's duplicate rule is keyed on
-// (ServiceAccount, audience): the gateway pod's bus-audience entry and its
-// agent-api-auth-audience entry pass together, and two entries on one
-// (ServiceAccount, audience) fail, whichever audience. An extra audience's
-// entry narrows on nothing and is unpadded, as the callout requires.
+// (ServiceAccount, audience): the gateway pod's bus-audience entry, its
+// agent-api-auth-audience entry and its alert-webhook-audience entry pass
+// together, and two entries on one (ServiceAccount, audience) fail, whichever
+// audience. An extra audience's entry narrows on nothing and is unpadded, as
+// the callout requires.
 func TestTheRenderedMapIsKeyedOnServiceAccountAndAudience(t *testing.T) {
 	agent := triageWatchersTestAgent()
 	primary := mapEntry(agentIdentity(agent, agent.Namespace))
 	extra := mapEntry(triageWatchersIdentity(agent, agent.Namespace))
-	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, extra}); err != nil {
-		t.Errorf("a bus-audience and an agent-api-auth-audience entry on one ServiceAccount: %v", err)
+	alert := mapEntry(alertWebhookIdentity(agent, agent.Namespace))
+	if primary.ServiceAccount != extra.ServiceAccount || primary.ServiceAccount != alert.ServiceAccount {
+		t.Fatalf("the three entries are on %q, %q and %q, want one ServiceAccount", primary.ServiceAccount, extra.ServiceAccount, alert.ServiceAccount)
+	}
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, extra, alert}); err != nil {
+		t.Errorf("a bus-audience, an agent-api-auth-audience and an alert-webhook-audience entry on one ServiceAccount: %v", err)
 	}
 	twin := extra
 	twin.User = "triage-watchers-twin"
 	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, extra, twin}); err == nil ||
 		!strings.Contains(err.Error(), "duplicate serviceAccount") {
 		t.Errorf("two entries on one (ServiceAccount, audience): %v, want a duplicate refusal", err)
+	}
+	alertTwin := alert
+	alertTwin.User = "alert-webhook-twin"
+	if err := validateA2AAuthMapIdentities([]a2aAuthMapIdentity{primary, extra, alert, alertTwin}); err == nil ||
+		!strings.Contains(err.Error(), "duplicate serviceAccount") {
+		t.Errorf("two entries on one (ServiceAccount, alert-webhook audience): %v, want a duplicate refusal", err)
 	}
 	other := primary
 	other.User = "agent-twin"

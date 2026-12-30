@@ -102,7 +102,8 @@ type a2aIdentity struct {
 	// audience, when set, is the extra token audience this principal's
 	// entry matches, beside the bus audience every other entry matches; the
 	// callout keys its map on (serviceAccount, audience). Only for
-	// a2aAuthCallout, and never with narrowing (triageWatchersIdentity).
+	// a2aAuthCallout, and never with narrowing (triageWatchersIdentity,
+	// alertWebhookIdentity).
 	audience string
 
 	// comment is rendered above this principal's block in nats.conf, for the
@@ -648,10 +649,11 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		bridgeIdentity(),
 		verifierIdentity(agent, ns),
 	}
-	// The watchers' trigger principal, only with
+	// The watchers' trigger principal and the alert path's
+	// (platformagent_alert_webhook_principal.go), only with
 	// spec.harness.tuning.triage.watcherSubmit on (platformagent_triage_watchers.go).
 	if triageWatcherSubmitEnabled(agent) {
-		ids = append(ids, triageWatchersIdentity(agent, ns))
+		ids = append(ids, triageWatchersIdentity(agent, ns), alertWebhookIdentity(agent, ns))
 	}
 	// The broker's session-credential revocation process
 	// (credential_proxy_session_revocations.go), unless the broker's

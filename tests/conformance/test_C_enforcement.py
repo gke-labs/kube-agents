@@ -251,6 +251,54 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{fixture}: a watcher-audience token is mounted in {sorted(mounts)}",
             )
 
+    _ALERT_WEBHOOK_BUS_AUDIENCE = "a2a-bus-alert-webhook"
+
+    @classmethod
+    def _token_projections(cls, node, audience: str) -> int:
+        """How many serviceAccountToken projections for audience are under node."""
+        if isinstance(node, list):
+            return sum(cls._token_projections(item, audience) for item in node)
+        if not isinstance(node, dict):
+            return 0
+        found = sum(cls._token_projections(value, audience) for value in node.values())
+        token = node.get("serviceAccountToken")
+        if isinstance(token, dict) and token.get("audience") == audience:
+            found += 1
+        return found
+
+    def test_C1_no_rendered_object_projects_the_alert_webhook_bus_audience(self) -> None:
+        """The alert-webhook bus principal's token is mounted in no container.
+
+        The callout maps a token for the alert-webhook bus audience, on the
+        gateway pod's ServiceAccount, to a principal apart from the watchers'
+        (triage-watchers), and each principal's grants name its own trigger
+        sources alone. So a watcher submits as alert-webhook only with a token
+        for that audience, and no container holds one: no rendered object,
+        whatever its kind, projects the audience under any volume name, so
+        nothing mounts it. Checked on the six conformance goldens and on the
+        settled one, which carries the A2A gateway Deployment. The operator maps the
+        audience only with spec.harness.tuning.triage.watcherSubmit on
+        (golden_triage_watchers, whose registered anchors are that map entry);
+        there the same walk finds the agent-api-auth audience's one
+        projection, so it reads the shape a projection is rendered in.
+        Minting a token instead is
+        test_C1_no_rendered_identity_can_reach_a_service_account_token's.
+        """
+        goldens = {**h.golden_documents(), "golden_settled": h.yaml_documents("golden_settled")}
+        for fixture, documents in goldens.items():
+            for document in documents:
+                found = self._token_projections(document, self._ALERT_WEBHOOK_BUS_AUDIENCE)
+                self.assertEqual(
+                    found, 0,
+                    f"{fixture}: {document.get('kind')} {document.get('metadata', {}).get('name')} "
+                    f"projects the alert-webhook bus audience",
+                )
+        seen = sum(
+            self._token_projections(document, self._AGENT_API_AUTH_BUS_AUDIENCE)
+            for document in goldens["golden_triage_watchers"]
+        )
+        self.assertEqual(seen, 1, "the walk does not find the agent-api-auth audience's projection")
+
     _AGENT_API_AUTH_BUS_AUDIENCE = "a2a-bus-agent-api-auth"
 
     def test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container(self) -> None:
