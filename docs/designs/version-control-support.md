@@ -830,9 +830,9 @@ other thing deleting the shim buys.
 
 The wrapper gives the agent's own `git` `core.hooksPath` pointed at an empty,
 root-owned directory, `core.fsmonitor` off, `protocol.ext.allow=never`,
-`safe.bareRepository=explicit`, and no system config — the hooks, `ext`,
-bare-repository and system-config settings `vcs.py` gives its own calls, plus
-`fsmonitor`. `-c` outranks every
+`safe.bareRepository=explicit`, and no system config — the same hooks,
+`fsmonitor`, `ext`, bare-repository and system-config settings `vcs.py` gives
+its own calls. `-c` outranks every
 config file, so a working copy that sets its own `core.hooksPath` — the step an
 injected `CONTRIBUTING.md` asked for — still gets the empty one. It is not a
 boundary, and does not claim to be. A repository-local `filter.<name>.clean`
@@ -906,7 +906,8 @@ about git.
 
 `vcs.py` runs that binary with `GIT_CONFIG_NOSYSTEM=1`,
 `GIT_CONFIG_GLOBAL=/dev/null`, `core.hooksPath` pointed at an empty directory,
-`protocol.ext.allow=never`, `safe.bareRepository=explicit`, and no `origin`. The clone's only config is the one
+`core.fsmonitor=false`, `protocol.ext.allow=never`,
+`safe.bareRepository=explicit`, and no `origin`. The clone's only config is the one
 git just wrote, so a `.gitattributes` naming `filter.foo.clean` finds no `foo`
 defined and is inert.
 
@@ -994,7 +995,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | Verb                                 | Request                                                                   | Response                                                                                 |
 | ------------------------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `capabilities`                       | `{repository}`                                                            | `{forge, repo, proposalNoun, verbs, acknowledge, labels, missing, baseBranch, fileUrl?}` |
-| `clone`                              | `{repository, branch?}`                                                   | `{forge, repo, branch, revision, size, bundleBase64, baseBranch}`                        |
+| `clone`                              | `{repository, branch?, haveRevision?, haveBranch?}`                       | `{forge, repo, branch, revision, size, bundleBase64?, upToDate?, baseBranch}`            |
 | `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                                   | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
 | `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}`      | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                      | `{proposal, forge, repo, claim?}`                                                        |
@@ -1022,6 +1023,14 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 `baseBranch` is the repository's configured base, or null when it has none.
 Where it is set, `proposal-create`'s `target`, and a first-round `publish`'s,
 must name it; [The shape](#the-shape) has the rule and the doors that hold it.
+
+When a caller already holds a clean working copy of `haveBranch` at
+`haveRevision`, `clone` checks the remote ref with `ls-remote` and, if both
+match, answers with `upToDate: true`, `size: 0`, and no `bundleBase64` so the
+caller reuses its copy in place. `vcs_client` omits `haveRevision` and
+`haveBranch` when `--force` is passed (the broker itself has no `--force`
+field); whenever those fields are absent or malformed, or `ls-remote` fails or
+disagrees, the broker returns a full bundle as before.
 
 `capabilities` also answers `fileUrl`: the web address of a file in the
 repository, with `{ref}` and `{path}` for the caller to fill. It is

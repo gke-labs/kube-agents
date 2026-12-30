@@ -39,6 +39,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 # `/opt/defaults/scripts` and `/opt/data/scripts` are how a script in the agent
@@ -125,6 +126,7 @@ BARE_LAYOUT_SKIPPED = (
 # file, so a repository cannot turn this off. deploy/sandbox/vcs-git.sh gives
 # the agent's own git the same pin.
 SAFE_BARE_REPOSITORY = "safe.bareRepository=explicit"
+SAFE_FSMONITOR = "core.fsmonitor=false"
 
 # How many untracked files the refusal below names before it counts the rest.
 # Enough that the caller can see what it is being asked about -- a stray report
@@ -243,9 +245,76 @@ PUBLISH_ANSWER_UNUSABLE_TEXT = (
 #: removed, and what a caller reads when one of them is not a text with
 #: characters in it, or when the bundle's text does not decode. Each of them
 #: is used after the removal, where a failure leaves a record with no tree.
+CLONE_VERB = "clone"
+CLONE_REPOSITORY_FIELD = "repository"
+CLONE_FORGE_FIELD = "forge"
+CLONE_REPO_FIELD = "repo"
+CLONE_BRANCH_FIELD = "branch"
+CLONE_BASE_BRANCH_FIELD = "baseBranch"
+CLONE_REVISION_FIELD = "revision"
+CLONE_SIZE_FIELD = "size"
+CLONE_FILES_FIELD = "files"
+CLONE_BUNDLE_BYTES_FIELD = "bundleBytes"
+CLONE_HISTORY_FIELD = "history"
+CLONE_HISTORY_COMPLETE = "complete"
+CLONE_REMOTES_FIELD = "remotes"
 CLONE_ANSWER_BUNDLE_FIELD = "bundleBase64"
-CLONE_ANSWER_TEXT_FIELDS = ("branch", "revision", CLONE_ANSWER_BUNDLE_FIELD)
+CLONE_ANSWER_TEXT_FIELDS = (CLONE_BRANCH_FIELD, CLONE_REVISION_FIELD, CLONE_ANSWER_BUNDLE_FIELD)
+CLONE_UP_TO_DATE_TEXT_FIELDS = (
+    CLONE_FORGE_FIELD,
+    CLONE_REPO_FIELD,
+    CLONE_BRANCH_FIELD,
+    CLONE_REVISION_FIELD,
+)
 CLONE_ANSWER_UNUSABLE_TEXT = "the broker's answer has no usable `{field}`; the working copy is as it was"
+CLONE_HAVE_REVISION_FIELD = "haveRevision"
+CLONE_HAVE_BRANCH_FIELD = "haveBranch"
+CLONE_UP_TO_DATE_FIELD = "upToDate"
+CLONE_REUSED_FIELD = "reused"
+SESSION_SPEC_FIELD = "spec"
+SESSION_KEY_FIELD = "key"
+SESSION_BASE_REVISION_FIELD = "baseRevision"
+SESSION_PATH_FIELD = "path"
+SESSION_FILE_FIELD = "_file"
+SESSION_DEFAULT_BRANCH_FIELD = "defaultBranch"
+URL_SCHEME_SEP = "://"
+URL_PATH_SEP = "/"
+URL_USER_SEP = "@"
+SCP_HOST_SEP = ":"
+HOST_DOT = "."
+GIT_SUFFIX = ".git"
+GIT_STATUS_PORCELAIN_IGNORED_ARGS = ("status", "--porcelain", "--ignored", "--untracked-files=all")
+GIT_REMOTE_CMD = "remote"
+GIT_ALL_REFS_ARGS = ("for-each-ref", "--format=%(refname)", "refs/")
+REFS_HEADS_PREFIX = "refs/heads/"
+GIT_REV_PARSE_BRANCH_ARGS = ("rev-parse", "--abbrev-ref", "HEAD")
+GIT_REV_PARSE_HEAD_ARGS = ("rev-parse", "HEAD")
+GIT_CONFIG_CMD = "config"
+GIT_CONFIG_LOCAL_LIST_ARGS = (GIT_CONFIG_CMD, "--local", "--no-includes", "--list", "--null")
+GIT_CONFIG_NULL_SEP = "\x00"
+GIT_CONFIG_KV_SEP = "\n"
+GIT_CONFIG_USER_NAME = "user.name"
+GIT_CONFIG_USER_EMAIL = "user.email"
+GIT_CONFIG_CORE_BARE = "core.bare"
+GIT_CONFIG_FALSE = "false"
+GIT_CONFIG_FRESH_CLONE_KEYS = frozenset(
+    {
+        "core.repositoryformatversion",
+        "core.filemode",
+        GIT_CONFIG_CORE_BARE,
+        "core.logallrefupdates",
+        "core.ignorecase",
+        "core.precomposeunicode",
+        "extensions.refstorage",
+        "extensions.objectformat",
+        GIT_CONFIG_USER_NAME,
+        GIT_CONFIG_USER_EMAIL,
+    }
+)
+GIT_LS_FILES_CMD = "ls-files"
+GIT_CLONE_QUIET_ARGS = ("clone", "--quiet", "--no-recurse-submodules", "--branch")
+GIT_REMOTE_REMOVE_ORIGIN_ARGS = ("remote", "remove", "origin")
+BUNDLE_TEMP_SUFFIX = ".bundle"
 
 #: The verb that opens a change proposal, and the record `call()` writes to stderr
 #: when the broker answers it with one: a single compact JSON object on its own
@@ -556,6 +625,7 @@ def local_git(cwd: Path, *args: str, check: bool = True, text: bool = True) -> s
     argv = [
         LOCAL_GIT,
         "-c", f"core.hooksPath={empty}",
+        "-c", SAFE_FSMONITOR,
         "-c", "protocol.ext.allow=never",
         "-c", "protocol.file.allow=always",
         "-c", SAFE_BARE_REPOSITORY,
@@ -867,8 +937,10 @@ def _refuse_to_discard(destination: Path, *, force: bool) -> None:
     """
     if force:
         return
+    dest_resolved = destination.resolve()
     session = next(
-        (s for s in all_sessions() if Path(s.get("path", "")) == destination), None
+        (s for s in all_sessions() if (p := _session_tree_path(s)) is not None and _same_path(p, dest_resolved)),
+        None,
     )
     reasons = []
     dirty = local_git(destination, "status", "--porcelain", check=False)
@@ -928,8 +1000,10 @@ def _refuse_a_collision(destination: Path, forge: str, repo: str, key: str) -> N
     stand in for consent to discard someone else's, so there is no flag past
     this one. `discard` on the occupant is, and it names what it is removing.
     """
+    dest_resolved = destination.resolve()
     occupant = next(
-        (s for s in all_sessions() if Path(s.get("path", "")) == destination), None
+        (s for s in all_sessions() if (p := _session_tree_path(s)) is not None and _same_path(p, dest_resolved)),
+        None,
     )
     if occupant is None:
         return
@@ -995,6 +1069,338 @@ def reap_stale_copies(keep: Path | None = None, *, ttl_hours: float | None = Non
     return removed
 
 
+def _same_path(candidate: Path, target_resolved: Path) -> bool:
+    """Whether ``candidate`` resolves to the same filesystem path as ``target_resolved``."""
+    try:
+        return candidate.resolve() == target_resolved
+    except OSError:
+        return candidate == target_resolved
+
+
+def _session_tree_path(session: dict) -> Path | None:
+    """Working-copy path recorded on ``session``, or ``None`` when absent or blank."""
+    raw = session.get(SESSION_PATH_FIELD)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return Path(raw)
+
+
+def _wire_spec_best_effort(spec: object) -> object:
+    """Resolve a registered bare slug through ``_on_the_wire``, falling back to ``spec``."""
+    try:
+        resolved = _on_the_wire(spec)
+    except Exception:
+        return spec
+    return resolved if isinstance(resolved, str) else spec
+
+
+def _spec_host_and_path(spec: object) -> tuple[str, str] | None:
+    """Return ``(host_with_optional_port, normalized_repo_path)`` for ``spec``, or ``None``.
+
+    Bare ``owner/name`` specs (including 2-segment dotted owners like
+    ``my.org/repo``) carry no host and return ``("", "owner/name")``. Non-string,
+    hostless schemed, or malformed URLs return ``None`` rather than raising.
+    """
+    if not isinstance(spec, str):
+        return None
+    text = spec.strip().lower().rstrip(URL_PATH_SEP)
+    if not text:
+        return None
+    if URL_SCHEME_SEP in text:
+        try:
+            parsed = urllib.parse.urlsplit(text)
+        except ValueError:
+            return None
+        netloc = parsed.netloc.rsplit(URL_USER_SEP, 1)[-1].lower()
+        repo_path = parsed.path.strip(URL_PATH_SEP).removesuffix(GIT_SUFFIX)
+        return (netloc, repo_path) if (netloc and repo_path) else None
+    first, sep, rest = text.partition(URL_PATH_SEP)
+    if SCP_HOST_SEP in first:
+        host_part, _, after_colon = first.partition(SCP_HOST_SEP)
+        if (
+            sep
+            and host_part
+            and URL_USER_SEP not in host_part
+            and after_colon.isdigit()
+            and URL_PATH_SEP in rest.strip(URL_PATH_SEP)
+        ):
+            netloc = first.lower()
+            repo_path = rest.strip(URL_PATH_SEP).removesuffix(GIT_SUFFIX)
+            return (netloc, repo_path) if repo_path else None
+        authority, _, scp_rest = text.partition(SCP_HOST_SEP)
+        host = authority.rsplit(URL_USER_SEP, 1)[-1].lower()
+        repo_path = scp_rest.strip(URL_PATH_SEP).removesuffix(GIT_SUFFIX)
+        return (host, repo_path) if (host and repo_path) else None
+    if sep and HOST_DOT in first and URL_PATH_SEP in rest.strip(URL_PATH_SEP):
+        repo_path = rest.strip(URL_PATH_SEP).removesuffix(GIT_SUFFIX)
+        return (first.lower(), repo_path) if repo_path else None
+    repo_path = text.removesuffix(GIT_SUFFIX)
+    return ("", repo_path) if repo_path else None
+
+
+def _hint_matching_sessions(sessions: list[dict], repository: str) -> list[dict]:
+    """Sessions that unambiguously match ``repository`` by exact host and path.
+
+    Used only as an optimization hint for ``haveRevision``/``haveBranch``; never
+    for refusals. Ambiguous, cross-forge, nested-group, or malformed specs return
+    ``[]`` so the broker answers authoritatively.
+    """
+    parsed_req = _spec_host_and_path(_wire_spec_best_effort(repository))
+    if parsed_req is None:
+        return []
+    req_host, req_path = parsed_req
+    if req_host:
+        hits: list[dict] = []
+        for session in sessions:
+            sess_spec = session.get(SESSION_SPEC_FIELD)
+            if not isinstance(sess_spec, str) or not sess_spec.strip():
+                continue
+            parsed_sess = _spec_host_and_path(_wire_spec_best_effort(sess_spec))
+            if parsed_sess is None:
+                continue
+            sess_host, sess_path = parsed_sess
+            if sess_host and sess_host == req_host and sess_path == req_path:
+                hits.append(session)
+        return hits
+
+    bare_hits: list[dict] = []
+    for session in sessions:
+        sess_spec = session.get(SESSION_SPEC_FIELD)
+        if not isinstance(sess_spec, str) or not sess_spec.strip():
+            continue
+        parsed_sess = _spec_host_and_path(_wire_spec_best_effort(sess_spec))
+        if parsed_sess is None:
+            continue
+        sess_host, sess_path = parsed_sess
+        if sess_host:
+            continue
+        sess_repo = session.get(CLONE_REPO_FIELD)
+        repo_norm = sess_repo.strip().lower() if isinstance(sess_repo, str) else ""
+        if sess_path == req_path or (repo_norm and repo_norm == req_path):
+            bare_hits.append(session)
+    distinct_forges = {
+        session.get(CLONE_FORGE_FIELD)
+        for session in bare_hits
+        if isinstance(session.get(CLONE_FORGE_FIELD), str) and session.get(CLONE_FORGE_FIELD)
+    }
+    return bare_hits if len(distinct_forges) <= 1 else []
+
+
+def _is_clean_checkout(tree: Path, expected_branch: str, expected_revision: str) -> bool:
+    """Whether `tree` is an unmodified, remote-free copy of `expected_branch` at `expected_revision`."""
+    try:
+        dotgit = tree / DOTGIT
+        if tree.is_symlink() or not tree.is_dir() or dotgit.is_symlink() or not dotgit.is_dir():
+            return False
+        if tree.resolve().parent != ROOT.resolve():
+            return False
+    except OSError:
+        return False
+    dirty = local_git(tree, *GIT_STATUS_PORCELAIN_IGNORED_ARGS, check=False)
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        return False
+    remotes = local_git(tree, GIT_REMOTE_CMD, check=False)
+    if remotes.returncode != 0 or remotes.stdout.strip():
+        return False
+    cur_branch = local_git(tree, *GIT_REV_PARSE_BRANCH_ARGS, check=False)
+    if cur_branch.returncode != 0 or cur_branch.stdout.strip() != expected_branch:
+        return False
+    cur_rev = local_git(tree, *GIT_REV_PARSE_HEAD_ARGS, check=False)
+    if cur_rev.returncode != 0 or cur_rev.stdout.strip() != expected_revision:
+        return False
+    refs = local_git(tree, *GIT_ALL_REFS_ARGS, check=False)
+    if refs.returncode != 0 or refs.stdout.split() != [f"{REFS_HEADS_PREFIX}{expected_branch}"]:
+        return False
+    cfg = local_git(tree, *GIT_CONFIG_LOCAL_LIST_ARGS, check=False)
+    if cfg.returncode != 0:
+        return False
+    config: dict[str, str] = {}
+    for entry in (cfg.stdout or "").split(GIT_CONFIG_NULL_SEP):
+        if not entry:
+            continue
+        cfg_key, sep, cfg_val = entry.partition(GIT_CONFIG_KV_SEP)
+        if not sep or cfg_key not in GIT_CONFIG_FRESH_CLONE_KEYS or cfg_key in config:
+            return False
+        config[cfg_key] = cfg_val
+    if (
+        config.get(GIT_CONFIG_CORE_BARE) != GIT_CONFIG_FALSE
+        or config.get(GIT_CONFIG_USER_NAME) != AUTHOR_NAME
+        or config.get(GIT_CONFIG_USER_EMAIL) != AUTHOR_EMAIL
+    ):
+        return False
+    return True
+
+
+def _clone_hint(
+    repository: str, branch: str | None, *, key: str | None
+) -> tuple[str | None, str | None]:
+    """Return ``(have_revision, have_branch)`` when one clean canonical copy matches.
+
+    Pure optimization hint: never refuses and never raises on malformed or
+    ambiguous inputs. Authoritative collision and dirty-copy refusals always
+    run post-broker once ``(forge, repo, branch)`` are known.
+    """
+    matching = _hint_matching_sessions(all_sessions(), repository)
+    if not matching:
+        return None, None
+    explicit_key = key or branch
+    if explicit_key:
+        candidates = [session for session in matching if key_of(session) == explicit_key]
+    else:
+        default_candidates = [
+            session
+            for session in matching
+            if session.get(SESSION_DEFAULT_BRANCH_FIELD) is True
+            and key_of(session) == session.get(CLONE_BRANCH_FIELD)
+        ]
+        if default_candidates:
+            candidates = default_candidates
+        else:
+            candidates = [
+                session
+                for session in matching
+                if key_of(session) == session.get(CLONE_BRANCH_FIELD)
+            ]
+    if len(candidates) != 1:
+        return None, None
+    candidate = candidates[0]
+    forge_name = candidate.get(CLONE_FORGE_FIELD)
+    repo_name = candidate.get(CLONE_REPO_FIELD)
+    cand_branch = candidate.get(CLONE_BRANCH_FIELD)
+    cand_rev = candidate.get(SESSION_BASE_REVISION_FIELD)
+    cand_path = _session_tree_path(candidate)
+    if (
+        cand_path is None
+        or not isinstance(forge_name, str)
+        or not forge_name
+        or not isinstance(repo_name, str)
+        or not repo_name
+        or not isinstance(cand_branch, str)
+        or not cand_branch
+        or not isinstance(cand_rev, str)
+        or not cand_rev
+    ):
+        return None, None
+    if branch is not None and cand_branch != branch:
+        return None, None
+    canonical_resolved = (ROOT / _slug(forge_name, repo_name, key_of(candidate))).resolve()
+    if not _same_path(cand_path, canonical_resolved):
+        return None, None
+    if not _is_clean_checkout(cand_path, cand_branch, cand_rev):
+        return None, None
+    return cand_rev, cand_branch
+
+
+def _validate_clone_bundle(answer: dict) -> bytes:
+    """Validate a full clone answer's text fields and decode its bundle before mutating disk."""
+    for field in CLONE_ANSWER_TEXT_FIELDS:
+        value = answer.get(field)
+        if not isinstance(value, str) or not value:
+            raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=field))
+    try:
+        # `validate`: without it the decoder drops each character that is not base64,
+        # and a text of such characters decodes to no bytes.
+        return base64.b64decode(answer[CLONE_ANSWER_BUNDLE_FIELD], validate=True)
+    except ValueError as exc:
+        # binascii.Error is a ValueError; a text that is not ASCII raises a plain one.
+        raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=CLONE_ANSWER_BUNDLE_FIELD)) from exc
+
+
+def _duplicate_sessions_for(forge: str, repo: str, key: str, destination: Path) -> list[dict]:
+    """Other session records for the same ``(forge, repo, key)`` or ``destination``."""
+    canonical_record = session_path(forge, repo, key)
+    dest_resolved = destination.resolve()
+    found: list[dict] = []
+    for session in all_sessions():
+        raw_file = session.get(SESSION_FILE_FIELD)
+        if isinstance(raw_file, str) and raw_file and Path(raw_file) == canonical_record:
+            continue
+        same_identity = (
+            session.get(CLONE_FORGE_FIELD),
+            session.get(CLONE_REPO_FIELD),
+            key_of(session),
+        ) == (forge, repo, key)
+        sess_path = _session_tree_path(session)
+        same_destination = sess_path is not None and _same_path(sess_path, dest_resolved)
+        if same_identity or same_destination:
+            found.append(session)
+    return found
+
+
+def _remove_duplicate_sessions(duplicates: list[dict], destination: Path) -> None:
+    """Delete superseded legacy/duplicate records and their trees under ``ROOT``."""
+    root_resolved = ROOT.resolve()
+    dest_resolved = destination.resolve()
+    for dup in duplicates:
+        dup_path = _session_tree_path(dup)
+        if dup_path is not None and dup_path.exists() and not dup_path.is_symlink():
+            try:
+                dup_resolved = dup_path.resolve()
+                if dup_resolved != dest_resolved and dup_resolved.parent == root_resolved:
+                    shutil.rmtree(dup_resolved, ignore_errors=True)
+            except OSError:
+                pass
+        dup_file = dup.get(SESSION_FILE_FIELD)
+        if isinstance(dup_file, str) and dup_file:
+            Path(dup_file).unlink(missing_ok=True)
+
+
+def _prepare_clone_target(
+    answer: dict,
+    *,
+    branch: str | None,
+    key: str | None,
+    force: bool,
+    reap: bool,
+) -> tuple[str, Path, list[dict], bool]:
+    """Resolve destination, verify collision/duplicate guards, and check clean-copy reuse."""
+    forge_name = answer[CLONE_FORGE_FIELD]
+    repo_name = answer[CLONE_REPO_FIELD]
+    answer_branch = answer[CLONE_BRANCH_FIELD]
+    answer_rev = answer[CLONE_REVISION_FIELD]
+    # `key` is for the caller that is about to cut a branch this copy is not on
+    # yet: `submit-suggestion` clones the base and then switches, and the copy
+    # belongs to that branch, not to the base every other card also clones.
+    resolved_key = key or branch or answer_branch
+    destination = ROOT / _slug(forge_name, repo_name, resolved_key)
+    dest_resolved = destination.resolve()
+    _refuse_a_collision(destination, forge_name, repo_name, resolved_key)
+    if reap:
+        # Here, because this is the one verb that adds to the scratch root. Best
+        # effort: a copy that could not be tidied is not a reason to refuse a read.
+        try:
+            reap_stale_copies(keep=destination)
+        except OSError:
+            pass
+    duplicates = _duplicate_sessions_for(forge_name, repo_name, resolved_key, destination)
+    for dup in duplicates:
+        dup_path = _session_tree_path(dup)
+        if dup_path is not None and not _same_path(dup_path, dest_resolved) and dup_path.exists():
+            _refuse_to_discard(dup_path, force=force)
+    reused = (
+        not force
+        and destination.exists()
+        and _is_clean_checkout(destination, answer_branch, answer_rev)
+    )
+    return resolved_key, destination, duplicates, reused
+
+
+def _was_default_branch_session(forge: str, repo: str, key: str, branch: str) -> bool:
+    """Whether the existing canonical session for ``(forge, repo, key)`` was a default-branch clone of ``branch``."""
+    canonical = session_path(forge, repo, key)
+    if not canonical.is_file():
+        return False
+    try:
+        existing = json.loads(canonical.read_text())
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(existing, dict)
+        and existing.get(SESSION_DEFAULT_BRANCH_FIELD) is True
+        and existing.get(CLONE_BRANCH_FIELD) == branch
+    )
+
+
 def clone(
     repository: str,
     branch: str | None = None,
@@ -1006,107 +1412,130 @@ def clone(
 
     One call to the broker, which clones, bundles and deletes its tree before
     answering. Nothing stays on the credential side after a read, and there is
-    no handle to release.
+    no handle to release. When a clean canonical copy already exists at the
+    remote tip and ``force`` is false, it is reused in place without
+    downloading or unpacking again.
     """
-    payload: dict = {"repository": repository}
+    have_rev, have_branch = (
+        (None, None) if force else _clone_hint(repository, branch, key=key)
+    )
+    base_payload: dict = {CLONE_REPOSITORY_FIELD: repository}
     if branch:
-        payload["branch"] = branch
-    answer = call("clone", payload)
-    # Read before anything is removed: a `--force` clone takes the existing copy
-    # away, and a value that fails after that leaves a record with no tree.
-    for field in CLONE_ANSWER_TEXT_FIELDS:
-        value = answer.get(field)
-        if not isinstance(value, str) or not value:
-            raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=field))
-    try:
-        # `validate`: without it the decoder drops each character that is not base64,
-        # and a text of such characters decodes to no bytes.
-        bundle = base64.b64decode(answer[CLONE_ANSWER_BUNDLE_FIELD], validate=True)
-    except ValueError as exc:
-        # binascii.Error is a ValueError; a text that is not ASCII raises a plain one.
-        raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=CLONE_ANSWER_BUNDLE_FIELD)) from exc
+        base_payload[CLONE_BRANCH_FIELD] = branch
+    payload = dict(base_payload)
+    sent_have = bool(have_rev and have_branch)
+    if sent_have:
+        payload[CLONE_HAVE_REVISION_FIELD] = have_rev
+        payload[CLONE_HAVE_BRANCH_FIELD] = have_branch
 
-    # `key` is for the caller that is about to cut a branch this copy is not on
-    # yet: `submit-suggestion` clones the base and then switches, and the copy
-    # belongs to that branch, not to the base every other card also clones.
-    key = key or branch or answer["branch"]
-    destination = ROOT / _slug(answer["forge"], answer["repo"], key)
-    _refuse_a_collision(destination, answer["forge"], answer["repo"], key)
-    # Here, because this is the one verb that adds to the scratch root. Best
-    # effort: a copy that could not be tidied is not a reason to refuse a read.
-    try:
-        reap_stale_copies(keep=destination)
-    except OSError:
-        pass
-    if destination.exists():
-        _refuse_to_discard(destination, force=force)
-        shutil.rmtree(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    handle, name = tempfile.mkstemp(dir=str(destination.parent), suffix=".bundle")
-    bundle_file = Path(name)
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(bundle)
-        # Cloning from a file gives the copy an `origin` pointing at the bundle.
-        # It is removed immediately: a remote is a thing a later command can be
-        # talked into fetching from or pushing to, and there is nothing here
-        # that should ever do either. Revisions go up through `publish`.
-        local_git(
-            destination.parent,
-            "clone", "--quiet", "--no-recurse-submodules",
-            "--branch", answer["branch"], str(bundle_file), str(destination),
+    answer = call(CLONE_VERB, payload)
+    is_up_to_date = sent_have and answer.get(CLONE_UP_TO_DATE_FIELD) is True
+    bundle: bytes | None = None
+    if is_up_to_date:
+        for field in CLONE_UP_TO_DATE_TEXT_FIELDS:
+            value = answer.get(field)
+            if not isinstance(value, str) or not value:
+                raise VcsError(CLONE_ANSWER_UNUSABLE_TEXT.format(field=field))
+    else:
+        # Read before anything is removed: a `--force` clone takes the existing copy
+        # away, and a value that fails after that leaves a record with no tree.
+        bundle = _validate_clone_bundle(answer)
+
+    resolved_key, destination, duplicates, reused = _prepare_clone_target(
+        answer, branch=branch, key=key, force=force, reap=True
+    )
+    if is_up_to_date and not reused:
+        # The copy changed or vanished between preflight and the broker's
+        # `upToDate` answer: refuse if dirty (without `--force`), otherwise
+        # fetch a full bundle and unpack cleanly.
+        if destination.exists():
+            _refuse_to_discard(destination, force=force)
+        answer = call(CLONE_VERB, base_payload)
+        bundle = _validate_clone_bundle(answer)
+        resolved_key, destination, duplicates, reused = _prepare_clone_target(
+            answer, branch=branch, key=key, force=force, reap=False
         )
-        local_git(destination, "remote", "remove", "origin", check=False)
-        # Into the copy, not just onto this script's own invocations. SKILL
-        # Step 2 has the agent run the sandbox git directly, and that git reads
-        # no global config -- the image deliberately has none -- so with no
-        # repository-local entry `git commit` dies on "Please tell me who you
-        # are", or, where the account's GECOS is empty as the sandbox `agent`
-        # user's is, on "empty ident name". `local_git` passes the same two as
-        # `-c` flags, which covers what this module runs and nothing the agent
-        # runs beside it.
-        local_git(destination, "config", "user.name", AUTHOR_NAME)
-        local_git(destination, "config", "user.email", AUTHOR_EMAIL)
-    finally:
-        bundle_file.unlink(missing_ok=True)
 
+    if not reused:
+        assert bundle is not None
+        if destination.exists():
+            _refuse_to_discard(destination, force=force)
+            shutil.rmtree(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=str(destination.parent), suffix=BUNDLE_TEMP_SUFFIX)
+        bundle_file = Path(name)
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(bundle)
+            # Cloning from a file gives the copy an `origin` pointing at the bundle.
+            # It is removed immediately: a remote is a thing a later command can be
+            # talked into fetching from or pushing to, and there is nothing here
+            # that should ever do either. Revisions go up through `publish`.
+            local_git(
+                destination.parent,
+                *GIT_CLONE_QUIET_ARGS,
+                answer[CLONE_BRANCH_FIELD], str(bundle_file), str(destination),
+            )
+            local_git(destination, *GIT_REMOTE_REMOVE_ORIGIN_ARGS, check=False)
+            # Into the copy, not just onto this script's own invocations. SKILL
+            # Step 2 has the agent run the sandbox git directly, and that git reads
+            # no global config -- the image deliberately has none -- so with no
+            # repository-local entry `git commit` dies on "Please tell me who you
+            # are", or, where the account's GECOS is empty as the sandbox `agent`
+            # user's is, on "empty ident name". `local_git` passes the same two as
+            # `-c` flags, which covers what this module runs and nothing the agent
+            # runs beside it.
+            local_git(destination, GIT_CONFIG_CMD, GIT_CONFIG_USER_NAME, AUTHOR_NAME)
+            local_git(destination, GIT_CONFIG_CMD, GIT_CONFIG_USER_EMAIL, AUTHOR_EMAIL)
+        finally:
+            bundle_file.unlink(missing_ok=True)
+
+    was_default = _was_default_branch_session(
+        answer[CLONE_FORGE_FIELD], answer[CLONE_REPO_FIELD], resolved_key, answer[CLONE_BRANCH_FIELD]
+    )
     session = {
-        "forge": answer["forge"],
-        "repo": answer["repo"],
-        "spec": repository,
-        "branch": answer["branch"],
+        CLONE_FORGE_FIELD: answer[CLONE_FORGE_FIELD],
+        CLONE_REPO_FIELD: answer[CLONE_REPO_FIELD],
+        SESSION_SPEC_FIELD: repository,
+        CLONE_BRANCH_FIELD: answer[CLONE_BRANCH_FIELD],
         # The branch the broker pins proposals onto this repository to, or None
         # when it pins nothing (or is older than the field). `proposal create`
         # defaults its target to it. `publish` defaults its target to the
         # branch the copy was cloned from, and refuses a copy cloned from any
         # branch but this one when no target is named.
-        "baseBranch": answer.get("baseBranch") or None,
+        CLONE_BASE_BRANCH_FIELD: answer.get(CLONE_BASE_BRANCH_FIELD) or None,
         # What this copy is for, and what its directory is named after.
-        "key": key,
+        SESSION_KEY_FIELD: resolved_key,
+        # Whether this copy is the repository's default-branch copy, preserved
+        # across explicit `--branch <same>` refreshes so default-branch hint
+        # lookup still recognizes it.
+        SESSION_DEFAULT_BRANCH_FIELD: (branch is None and key is None) or was_default,
         # What `publish` proves its revisions descend from. Recorded at clone
         # time and never updated by a local commit: it is the last point the
         # broker and this container agreed on.
-        "baseRevision": answer["revision"],
-        "path": str(destination),
+        SESSION_BASE_REVISION_FIELD: answer[CLONE_REVISION_FIELD],
+        SESSION_PATH_FIELD: str(destination),
     }
     save_session(session)
-    tracked = local_git(destination, "ls-files").stdout.splitlines()
+    _remove_duplicate_sessions(duplicates, destination)
+    tracked = local_git(destination, GIT_LS_FILES_CMD).stdout.splitlines()
     return {
-        "forge": answer["forge"],
-        "repo": answer["repo"],
-        "branch": answer["branch"],
-        "baseBranch": answer.get("baseBranch") or None,
-        "revision": answer["revision"],
-        "path": str(destination),
-        "files": len(tracked),
-        "bundleBytes": answer["size"],
+        CLONE_FORGE_FIELD: answer[CLONE_FORGE_FIELD],
+        CLONE_REPO_FIELD: answer[CLONE_REPO_FIELD],
+        CLONE_BRANCH_FIELD: answer[CLONE_BRANCH_FIELD],
+        CLONE_BASE_BRANCH_FIELD: answer.get(CLONE_BASE_BRANCH_FIELD) or None,
+        CLONE_REVISION_FIELD: answer[CLONE_REVISION_FIELD],
+        SESSION_PATH_FIELD: str(destination),
+        CLONE_FILES_FIELD: len(tracked),
+        CLONE_BUNDLE_BYTES_FIELD: answer.get(CLONE_SIZE_FIELD, 0),
+        CLONE_REUSED_FIELD: reused,
         # Said out loud because it is the whole reason this verb exists: the
         # thing on disk is a repository, and every question about its past is
         # answerable here without asking anybody for a credential. History is
         # always complete — a bundle cannot carry a shallow boundary, so there
         # is no truncated case for a caller to have to notice.
-        "history": "complete",
-        "remotes": [],
+        CLONE_HISTORY_FIELD: CLONE_HISTORY_COMPLETE,
+        CLONE_REMOTES_FIELD: [],
     }
 
 

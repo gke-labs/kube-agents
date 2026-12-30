@@ -142,8 +142,10 @@ branch as well as its repository, so a card working a _different_ branch of the
 same repository gets a copy of its own rather than yours. That is naming, not a
 permission boundary, and it does not separate two cards reading the _same_
 branch: with no `--branch` every reader asks for the trunk and every reader
-lands on the one directory. The second `clone` replaces what is there, and
-refuses to when that copy holds work that was never published. When two copies
+lands on the one directory. A second `clone` reuses a clean copy in place when
+the remote branch tip has not moved, replaces it when the remote has moved, and
+refuses when that copy holds work that was never published unless `--force` is
+passed (which always replaces the copy with a fresh clone). When two copies
 of one repository exist, `--repo` no longer picks between them: **run the verb from inside the
 copy you mean.** The refusal names the paths.
 
