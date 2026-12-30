@@ -345,6 +345,17 @@ func buildReportSeedHashNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *netwo
 
 // buildReportSeedClone is the CSI clone of the sandbox's data claim: the
 // source's class, volume mode and size, ReadWriteOnce.
+// reportSeedZoneAffinity holds a pod to one zone by the well-known zone label,
+// which every Kubernetes node carries in a zonal cluster and Autopilot admits
+// in node affinity.
+func reportSeedZoneAffinity(zone string) *corev1.Affinity {
+	return &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+			MatchExpressions: []corev1.NodeSelectorRequirement{{Key: corev1.LabelTopologyZone, Operator: corev1.NodeSelectorOpIn, Values: []string{zone}}},
+		}}},
+	}}
+}
+
 func buildReportSeedClone(agent *agentv1alpha1.PlatformAgent, source *corev1.PersistentVolumeClaim, size resource.Quantity, nonce string) *corev1.PersistentVolumeClaim {
 	pvc := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
@@ -368,7 +379,7 @@ func buildReportSeedClone(agent *agentv1alpha1.PlatformAgent, source *corev1.Per
 // buildReportSeedHashPod is the one-shot pod that digests the export files on
 // the clone of the sandbox's data claim. It carries the dedicated label only,
 // so no other policy the operator renders selects it. It is not pinned to a
-// node: it takes the source volume's zone (startReportSeedHash) and the
+// node: it takes the sandbox node's zone (startReportSeedHash) and the
 // sandbox's node selector, tolerations and runtime class, and the scheduler
 // picks the node.
 func buildReportSeedHashPod(agent *agentv1alpha1.PlatformAgent, sandbox *corev1.Pod, image, clone, nonce string) *corev1.Pod {
@@ -677,6 +688,20 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 	if !ok {
 		return refuse(reportSeedReasonImageNotPinned, fmt.Sprintf("the shell sandbox pod %s reports no image digest of %s's repository for its %s container", sandboxName, sts.Name, shellSandboxContainerName))
 	}
+	// The data claim's disk is attached to the sandbox's node, so a zonal
+	// disk, and the clone made from it, are in that node's zone. The hash pod
+	// is held to the zone by the well-known label, not by copying the volume's
+	// affinity: a CSI driver writes its own topology keys there, which
+	// Autopilot refuses in a pod's node affinity.
+	// reportSeedSandboxRunning has refused a pod on no node.
+	node := &corev1.Node{}
+	switch err := r.podReader().Get(ctx, client.ObjectKey{Name: sandbox.Spec.NodeName}, node); {
+	case apierrors.IsNotFound(err):
+		return refuse(reportSeedReasonSandboxNotRunning, fmt.Sprintf("the shell sandbox pod %s is on node %s, which does not exist", sandboxName, sandbox.Spec.NodeName))
+	case err != nil:
+		return 0, err
+	}
+	zone := node.Labels[corev1.LabelTopologyZone]
 
 	np := buildReportSeedHashNetworkPolicy(agent)
 	if err := ctrl.SetControllerReference(agent, np, r.Scheme); err != nil {
@@ -743,23 +768,11 @@ func (r *PlatformAgentReconciler) startReportSeedHash(ctx context.Context, agent
 
 	// A zonal clone is provisioned where its source disk is, and with a
 	// WaitForFirstConsumer class the scheduler picks the node first: the pod
-	// takes the source volume's node affinity so it lands in that zone.
-	var placement *corev1.VolumeNodeAffinity
-	if claim.Spec.VolumeName != "" {
-		pv := &corev1.PersistentVolume{}
-		switch err := r.podReader().Get(ctx, client.ObjectKey{Name: claim.Spec.VolumeName}, pv); {
-		case apierrors.IsNotFound(err):
-			return refuse(reportSeedReasonClaimNotClonable, fmt.Sprintf("the shell sandbox's data claim %s is bound to volume %s, which does not exist", claimName, claim.Spec.VolumeName))
-		case err != nil:
-			return 0, err
-		}
-		placement = pv.Spec.NodeAffinity
-	}
+	// is held to the sandbox node's zone so it lands where the clone can be
+	// made. A node with no zone label is in no zone to keep to.
 	pod := buildReportSeedHashPod(agent, sandbox, image, clone.Name, req.nonce)
-	if placement != nil && placement.Required != nil {
-		pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
-			RequiredDuringSchedulingIgnoredDuringExecution: placement.Required.DeepCopy(),
-		}}
+	if zone != "" {
+		pod.Spec.Affinity = reportSeedZoneAffinity(zone)
 	}
 	if err := ctrl.SetControllerReference(agent, pod, r.Scheme); err != nil {
 		return 0, err

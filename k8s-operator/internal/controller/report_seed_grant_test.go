@@ -96,6 +96,18 @@ func seedStorageClass() *storagev1.StorageClass {
 	}
 }
 
+// seedTestZone is the sandbox node's zone.
+const seedTestZone = "us-central1-a"
+
+// seedNode is the sandbox's node, in seedTestZone. It also carries the CSI
+// driver's own zone key, which a pod's node affinity must never take.
+func seedNode() *corev1.Node {
+	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: seedTestNode, Labels: map[string]string{
+		corev1.LabelTopologyZone: seedTestZone,
+		"topology.gke.io/zone":   seedTestZone,
+	}}}
+}
+
 func seedSandboxPod() *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -166,7 +178,7 @@ func newSeedFixtureWith(t *testing.T, funcs interceptor.Funcs, agent *agentv1alp
 	scheme := setupScheme()
 	cl := fake.NewClientBuilder().
 		WithScheme(scheme).
-		WithObjects(append([]client.Object{agent, seedSandboxStatefulSet(), seedStorageClass()}, objs...)...).
+		WithObjects(append([]client.Object{agent, seedSandboxStatefulSet(), seedStorageClass(), seedNode()}, objs...)...).
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
 		WithInterceptorFuncs(seedUIDs(funcs)).
 		Build()
@@ -496,8 +508,11 @@ func TestReportSeedGrantClonesTheClaim(t *testing.T) {
 		t.Errorf("size = %s", got.String())
 	}
 	pod := f.hashPod()
-	if pod.Spec.NodeName != "" || pod.Spec.Affinity != nil || len(pod.Spec.NodeSelector) != 0 {
-		t.Errorf("the hash pod is pinned: node %q affinity %v selector %v", pod.Spec.NodeName, pod.Spec.Affinity, pod.Spec.NodeSelector)
+	if pod.Spec.NodeName != "" || len(pod.Spec.NodeSelector) != 0 {
+		t.Errorf("the hash pod is pinned: node %q selector %v", pod.Spec.NodeName, pod.Spec.NodeSelector)
+	}
+	if !equality.Semantic.DeepEqual(pod.Spec.Affinity, reportSeedZoneAffinity(seedTestZone)) {
+		t.Errorf("affinity = %+v, want the sandbox node's zone alone", pod.Spec.Affinity)
 	}
 	if v := pod.Spec.Volumes; len(v) != 1 || v[0].PersistentVolumeClaim == nil || v[0].PersistentVolumeClaim.ClaimName != "pa-report-seed-clone" {
 		t.Errorf("volumes = %+v, want the clone", v)
@@ -1434,17 +1449,13 @@ func TestReportSeedGrantPollsWhenTheCloneVanishes(t *testing.T) {
 	}
 }
 
-// The hash pod takes the source volume's node affinity, so a zonal clone and
-// its pod land in the same zone; a claim bound to a missing volume is refused.
-func TestReportSeedGrantPlacesThePodInTheSourceZone(t *testing.T) {
-	zone := &corev1.NodeSelector{NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
-		Key: "topology.gke.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{"us-central1-a"},
-	}}}}}
-	pv := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pvc-source"},
-		Spec:       corev1.PersistentVolumeSpec{NodeAffinity: &corev1.VolumeNodeAffinity{Required: zone}},
-	}
-	objs := func(withPV bool) []client.Object {
+// The hash pod is held to the sandbox node's zone by the well-known label
+// alone. A source volume's affinity, whose keys a CSI driver writes and
+// Autopilot refuses in a pod (topology.gke.io/zone), is never copied. A node
+// with no zone label gets no affinity; a sandbox on no node, or on a node
+// that is gone, is refused before any clone is made.
+func TestReportSeedGrantPlacesThePodInTheSandboxZone(t *testing.T) {
+	withPV := func() []client.Object {
 		var out []client.Object
 		for _, o := range seedValidHashObjects() {
 			if c, ok := o.(*corev1.PersistentVolumeClaim); ok {
@@ -1452,31 +1463,134 @@ func TestReportSeedGrantPlacesThePodInTheSourceZone(t *testing.T) {
 			}
 			out = append(out, o)
 		}
-		if withPV {
-			out = append(out, pv.DeepCopy())
-		}
-		return out
+		return append(out, &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: "pvc-source"},
+			Spec: corev1.PersistentVolumeSpec{NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{
+				NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
+					Key: "topology.gke.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{seedTestZone},
+				}}}},
+			}}},
+		})
 	}
-	t.Run("zone copied", func(t *testing.T) {
-		f := newSeedFixture(t, seedRequest(), objs(true)...)
+	t.Run("zone from the node, never the volume", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), withPV()...)
 		f.pass()
 		pod := f.hashPod()
 		if pod == nil {
 			t.Fatal("no hash pod")
 		}
-		if pod.Spec.NodeName != "" {
-			t.Errorf("nodeName = %q", pod.Spec.NodeName)
-		}
-		a := pod.Spec.Affinity
-		if a == nil || a.NodeAffinity == nil || !equality.Semantic.DeepEqual(a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution, zone) {
-			t.Errorf("affinity = %+v, want the source volume's", a)
+		if !equality.Semantic.DeepEqual(pod.Spec.Affinity, reportSeedZoneAffinity(seedTestZone)) {
+			t.Errorf("affinity = %+v, want only %s in %s", pod.Spec.Affinity, corev1.LabelTopologyZone, seedTestZone)
 		}
 	})
-	t.Run("volume missing", func(t *testing.T) {
-		f := newSeedFixture(t, seedRequest(), objs(false)...)
+	t.Run("no zone label", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+		n := seedNode()
+		n.Labels = nil
+		if err := f.cl.Update(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
 		f.pass()
-		f.wantNoGrantRecorded(reportSeedReasonClaimNotClonable)
+		if pod := f.hashPod(); pod == nil || pod.Spec.Affinity != nil {
+			t.Fatalf("want a hash pod with no affinity, got %+v", pod)
+		}
 	})
+	t.Run("node gone", func(t *testing.T) {
+		f := newSeedFixture(t, seedRequest(), seedValidHashObjects()...)
+		if err := f.cl.Delete(context.Background(), seedNode()); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		f.wantNoGrantRecorded(reportSeedReasonSandboxNotRunning)
+		if f.clone() != nil {
+			t.Error("a clone was made for a sandbox on a node that is gone")
+		}
+	})
+	t.Run("no node", func(t *testing.T) {
+		var objs []client.Object
+		for _, o := range seedValidHashObjects() {
+			if p, ok := o.(*corev1.Pod); ok && p.Name == "pa-shell-0" {
+				p.Spec.NodeName = ""
+			}
+			objs = append(objs, o)
+		}
+		f := newSeedFixture(t, seedRequest(), objs...)
+		f.pass()
+		f.wantNoGrantRecorded(reportSeedReasonSandboxNotRunning)
+		// Refused by the running-replica check, before any node read: an API
+		// server answers a Get with an empty name with an error, not NotFound.
+		if c := f.condition(); !strings.Contains(c.Message, "is not a running replica") {
+			t.Errorf("message = %q, want the no-node refusal", c.Message)
+		}
+		if f.clone() != nil {
+			t.Error("a clone was made for a sandbox on no node")
+		}
+	})
+}
+
+// autopilotNodeKeys are node label keys GKE Autopilot admits in a pod's node
+// selector and node affinity (its autogke-node-affinity-selector-limitation
+// constraint), as far as the operator uses them. A key outside it is refused
+// at admission on Autopilot, so the hash pod must not carry one.
+var autopilotNodeKeys = map[string]bool{
+	corev1.LabelTopologyZone:   true,
+	corev1.LabelTopologyRegion: true,
+	corev1.LabelOSStable:       true,
+	corev1.LabelArchStable:     true,
+	"sandbox.gke.io/runtime":   true,
+}
+
+// Every node selector and affinity key on the hash pod, with the sandbox as
+// the operator renders it, is one Autopilot admits.
+func TestReportSeedHashPodNodeKeysAreAdmittedOnAutopilot(t *testing.T) {
+	agent := seedAgent("")
+	rendered := buildShellSandboxStatefulSet(agent, "keys", credentialProxySandboxURL(agent), "")
+	sandbox := seedSandboxPod()
+	sandbox.Spec.NodeSelector = rendered.Spec.Template.Spec.NodeSelector
+	// The source volume carries the CSI driver's zone key, as PD CSI writes it.
+	claim := seedClaim(corev1.ReadWriteOnce)
+	claim.Spec.VolumeName = "pvc-source"
+	pv := &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-source"},
+		Spec: corev1.PersistentVolumeSpec{NodeAffinity: &corev1.VolumeNodeAffinity{Required: &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
+				Key: "topology.gke.io/zone", Operator: corev1.NodeSelectorOpIn, Values: []string{seedTestZone},
+			}}}},
+		}}},
+	}
+	f := newSeedFixture(t, seedRequest(), claim, pv, sandbox)
+	f.pass()
+	pod := f.hashPod()
+	if pod == nil {
+		t.Fatal("no hash pod")
+	}
+	var keys []string
+	for k := range pod.Spec.NodeSelector {
+		keys = append(keys, k)
+	}
+	if a := pod.Spec.Affinity; a != nil && a.NodeAffinity != nil {
+		if a.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution != nil {
+			t.Error("the hash pod sets a preferred node affinity")
+		}
+		if req := a.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution; req != nil {
+			for _, term := range req.NodeSelectorTerms {
+				for _, e := range term.MatchExpressions {
+					keys = append(keys, e.Key)
+				}
+				if len(term.MatchFields) != 0 {
+					t.Error("the hash pod's affinity matches node fields")
+				}
+			}
+		}
+	}
+	if len(keys) == 0 {
+		t.Fatal("the hash pod has no node keys to check: the fixture lost the zone")
+	}
+	for _, k := range keys {
+		if !autopilotNodeKeys[k] {
+			t.Errorf("the hash pod selects nodes by %q, which Autopilot refuses", k)
+		}
+	}
 }
 
 // A grant needs the clone the pod read to be bound.
