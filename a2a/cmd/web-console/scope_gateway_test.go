@@ -185,15 +185,30 @@ func TestTheScopeOnTheGatewayWithoutAScope(t *testing.T) {
 	if !strings.Contains(got.Notice, "your login was refused") || scopeAsks != 1 {
 		t.Fatalf("refused: notice %q", got.Notice)
 	}
-	// The gateway answered, so it is up: the watcher reads not reported,
+	// The gateway answered, so it is up: the watcher reads not available,
 	// never unreachable.
 	if got.EventWatcher.Status != watcherStatusUnavailable {
-		t.Fatalf("refused: watcher %+v, want unknown", got.EventWatcher)
+		t.Fatalf("refused: watcher %+v, want %q", got.EventWatcher, watcherStatusUnavailable)
 	}
 	silent := gatewayServer(t, nil)
 	got = getConsoleJSON[scopeResponse](t, silent, "/api/scope", "Bearer tok")
 	if got.EventWatcher.Status != watcherStatusUnreachable || got.EventWatcher.Detail != errConsoleReadSilent.Error() {
 		t.Fatalf("silent: watcher %+v", got.EventWatcher)
+	}
+	// What failed is the gateway's answer, not the install's cluster: its
+	// rows are not available, never unreachable with a GKE remediation.
+	if len(got.Clusters) == 0 || len(got.Projects) == 0 {
+		t.Fatalf("silent: no install rows: %+v", got)
+	}
+	for _, c := range got.Clusters {
+		if c.Outcome != outcomeUnavailable || c.Remediation != "" {
+			t.Fatalf("silent: cluster row %+v, want %q and no remediation", c, outcomeUnavailable)
+		}
+	}
+	for _, p := range got.Projects {
+		if p.Outcome != outcomeUnavailable || p.Remediation != "" {
+			t.Fatalf("silent: project row %+v, want %q and no remediation", p, outcomeUnavailable)
+		}
 	}
 }
 
