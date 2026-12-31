@@ -54,8 +54,8 @@ func TestTheRollFreezeSurvivesTheOperatorsOwnApplyEnvtest(t *testing.T) {
 		t.Fatalf("partition %d after the operator's own apply, want it kept at %d", p, replicas)
 	}
 	for _, mf := range sts.ManagedFields {
-		if mf.Manager == fieldOwner && mf.FieldsV1 != nil && containsPartition(string(mf.FieldsV1.Raw)) {
-			t.Errorf("%s owns the partition: %s", fieldOwner, mf.FieldsV1.Raw)
+		if mf.Manager == fieldOwner && mf.FieldsV1 != nil && containsPartition(string(mf.FieldsV1.GetRawBytes())) {
+			t.Errorf("%s owns the partition: %s", fieldOwner, mf.FieldsV1.GetRawBytes())
 		}
 	}
 	if !a2aBusRollFrozen(sts) {

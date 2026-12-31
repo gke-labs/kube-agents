@@ -172,7 +172,7 @@ func ownership(obj *unstructured.Unstructured) []fieldOwner {
 			owner.UpdatedAt = entry.Time.Time
 		}
 		if entry.FieldsV1 != nil {
-			owner.Paths = fieldPaths(entry.FieldsV1.Raw)
+			owner.Paths = fieldPaths(entry.FieldsV1.GetRawBytes())
 		}
 		owners = append(owners, owner)
 	}

@@ -316,7 +316,7 @@ func findForeignTemplateFields(managed []metav1.ManagedFieldsEntry, scope foreig
 		if e.FieldsV1 == nil {
 			continue
 		}
-		tree, err := parseFieldsV1(e.FieldsV1.Raw)
+		tree, err := parseFieldsV1(e.FieldsV1.GetRawBytes())
 		if err != nil {
 			return nil, fmt.Errorf("parsing the fields of manager %q: %w", e.Manager, err)
 		}
@@ -381,7 +381,7 @@ func operatorOwnedTree(managed []metav1.ManagedFieldsEntry) fieldsTree {
 		if e.FieldsV1 == nil || !isOperatorFieldEntry(e) {
 			continue
 		}
-		if tree, err := parseFieldsV1(e.FieldsV1.Raw); err == nil {
+		if tree, err := parseFieldsV1(e.FieldsV1.GetRawBytes()); err == nil {
 			ours.merge(tree)
 		}
 	}

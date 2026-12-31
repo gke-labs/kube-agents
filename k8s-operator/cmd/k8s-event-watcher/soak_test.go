@@ -96,7 +96,7 @@ func soakEventList(n int) *corev1.EventList {
 					APIVersion: "v1",
 					Time:       &now,
 					FieldsType: "FieldsV1",
-					FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}}`)},
+					FieldsV1:   fieldsV1Of([]byte(`{"f:count":{},"f:firstTimestamp":{},"f:involvedObject":{},"f:lastTimestamp":{},"f:message":{},"f:reason":{},"f:source":{"f:component":{},"f:host":{}},"f:type":{}}`)),
 				}},
 			},
 			InvolvedObject: corev1.ObjectReference{

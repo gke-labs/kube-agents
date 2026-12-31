@@ -455,7 +455,7 @@ func managedField(manager, operation, subresource string, at metav1.Time, fields
 		APIVersion:  apiVersionV1,
 		Time:        &at,
 		FieldsType:  fieldsTypeV1,
-		FieldsV1:    &metav1.FieldsV1{Raw: []byte(fields)},
+		FieldsV1:    fieldsV1Of([]byte(fields)),
 		Subresource: subresource,
 	}
 }

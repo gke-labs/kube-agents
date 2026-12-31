@@ -487,7 +487,7 @@ func makeManagedField(manager, apiVersion string, op metav1.ManagedFieldsOperati
 		APIVersion:  apiVersion,
 		Time:        &at,
 		FieldsType:  "FieldsV1",
-		FieldsV1:    &metav1.FieldsV1{Raw: []byte(rawFields)},
+		FieldsV1:    fieldsV1Of([]byte(rawFields)),
 		Subresource: subresource,
 	}
 }
