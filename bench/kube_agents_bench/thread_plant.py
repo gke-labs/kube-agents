@@ -24,9 +24,12 @@ carries the thread's stored report, as a turn in a chat thread under a
 stored report does.
 
 The plants go in the order the ``report:`` lines are written, one request
-each, and each waits for the door's answer before the next is sent. So a case
-can plant a report that offers no fix first and a report with options second;
-the first plant is the thread's first kept row.
+each, and each waits for the door's answer before the next is sent. Each
+plant writes the thread's one stored row in turn, through the gateway's own
+store rule: which report the next turn carries, and which one an apply is
+judged against, is the gateway's to decide, not the directive's. A case can
+plant a report that offers no fix and then one with options, to grade that
+rule.
 
 Then the harness sends ``reply:`` as the opening turn of the thread, with no
 ``replyTo``: the turn names no report, so what it carries is the thread's

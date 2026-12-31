@@ -17,7 +17,7 @@ import (
 // report or a card's report into one, without a task or an agent behind
 // it, so an eval can send a human turn under a report the answering
 // session never produced (the bench's reply-under-planted-report
-// directive). The report is one relayed transcript entry, marked kept
+// directive, and reply-in-planted-thread, which plants durably). The report is one relayed transcript entry, marked kept
 // (PostNotifyFrame), and is kept under a root the door mints, which the
 // caller names as the turn's replyTo; the turn then carries it as a
 // pushedReport part exactly as a turn under a card's report does

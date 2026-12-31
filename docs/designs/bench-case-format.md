@@ -166,8 +166,9 @@ A first line of `[bench:reply-in-planted-thread]`, with a `source:` line, one or
 `reply:` line under it, plants each report in the order written into a fresh inject thread (`inject:thread/<id>`)
 through the inject door's plant route as a durable plant under that source, then sends the reply as the thread's
 opening turn with no `replyTo` ([`bench/kube_agents_bench/thread_plant.py`](../../bench/kube_agents_bench/thread_plant.py)).
-The first report planted stays the thread's first kept row, so a case can plant a report that offers no fix ahead of
-one with options. `source:` must be one the door stores a durable plant under (`lib.IncidentApplySources`); a
+Each plant writes the thread's one stored row in turn under the gateway's store rule, so which report the turn
+carries, and which one an apply is judged against, is the gateway's to decide. A case can plant a report that offers
+no fix and then one with options to grade that rule. `source:` must be one the door stores a durable plant under (`lib.IncidentApplySources`); a
 missing or unknown source is refused when the case is read. The case's objectives grade the answer. The harness
 writes `harness_report_planted` for each plant, and a plant the door refuses or doesn't store is infrastructure.
 Inject transport only.
