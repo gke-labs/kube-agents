@@ -41,7 +41,7 @@ func managedEntry(manager string, op metav1.ManagedFieldsOperationType, fields s
 		Manager:    manager,
 		Operation:  op,
 		FieldsType: "FieldsV1",
-		FieldsV1:   &metav1.FieldsV1{Raw: []byte(fields)},
+		FieldsV1:   fieldsV1Of([]byte(fields)),
 	}
 }
 
@@ -660,5 +660,33 @@ func TestRecheckKeepsRememberedFindingsOnAFailedRead(t *testing.T) {
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	if msg := foreignTemplateFieldsFrom(ctx).message(); !strings.Contains(msg, sidecar.display()) {
 		t.Errorf("a failed read dropped the remembered finding: %q", msg)
+	}
+}
+
+// operatorOwnedTree reads the operator's own Apply entries through
+// FieldsV1's accessor, and only those: another manager's entry, the
+// operator's own Update, an entry with no FieldsV1 and one that doesn't parse
+// add nothing.
+func TestOperatorOwnedTreeReadsOnlyTheOperatorsApplyEntries(t *testing.T) {
+	broken := managedEntry(fieldOwner, metav1.ManagedFieldsOperationApply, `{not json`)
+	noFields := managedEntry(fieldOwner, metav1.ManagedFieldsOperationApply, `{}`)
+	noFields.FieldsV1 = nil
+	tree := operatorOwnedTree([]metav1.ManagedFieldsEntry{
+		managedEntry(fieldOwner, metav1.ManagedFieldsOperationApply, `{"f:spec": {"f:replicas": {}}}`),
+		managedEntry(fieldOwner, metav1.ManagedFieldsOperationApply, `{"f:spec": {"f:paused": {}}}`),
+		managedEntry("intruder", metav1.ManagedFieldsOperationApply, `{"f:spec": {"f:minReadySeconds": {}}}`),
+		managedEntry(fieldOwner, metav1.ManagedFieldsOperationUpdate, `{"f:spec": {"f:revisionHistoryLimit": {}}}`),
+		broken,
+		noFields,
+	})
+	for _, want := range []string{"f:replicas", "f:paused"} {
+		if tree.at("f:spec", want) == nil {
+			t.Errorf("the operator's tree lacks spec %s: %v", want, tree)
+		}
+	}
+	for _, not := range []string{"f:minReadySeconds", "f:revisionHistoryLimit"} {
+		if tree.at("f:spec", not) != nil {
+			t.Errorf("the operator's tree holds spec %s, which it doesn't own by Apply: %v", not, tree)
+		}
 	}
 }

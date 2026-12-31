@@ -82,7 +82,7 @@ func kubeletShapedEvent(i int) corev1.Event {
 				APIVersion: "v1",
 				Time:       &metav1.Time{Time: time.Now()},
 				FieldsType: "FieldsV1",
-				FieldsV1:   &metav1.FieldsV1{Raw: []byte(strings.Repeat("f", retentionFieldsV1Bytes))},
+				FieldsV1:   fieldsV1Of([]byte(strings.Repeat("f", retentionFieldsV1Bytes))),
 			}},
 		},
 		InvolvedObject: corev1.ObjectReference{

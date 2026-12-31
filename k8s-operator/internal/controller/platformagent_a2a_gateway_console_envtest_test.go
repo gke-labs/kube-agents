@@ -585,7 +585,7 @@ func replicasManagers(t *testing.T, dep *appsv1.Deployment) []string {
 			continue
 		}
 		var fields map[string]any
-		if err := json.Unmarshal(mf.FieldsV1.Raw, &fields); err != nil {
+		if err := json.Unmarshal(mf.FieldsV1.GetRawBytes(), &fields); err != nil {
 			t.Fatalf("decoding managedFields for %s: %v", mf.Manager, err)
 		}
 		if spec, ok := fields["f:spec"].(map[string]any); ok {

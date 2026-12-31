@@ -40,7 +40,7 @@ func entry(manager, operation, subresource, fieldsJSON string, at *time.Time) me
 		Subresource: subresource,
 	}
 	if fieldsJSON != "" {
-		e.FieldsV1 = &metav1.FieldsV1{Raw: []byte(fieldsJSON)}
+		e.FieldsV1 = fieldsV1Of([]byte(fieldsJSON))
 	}
 	if at != nil {
 		e.Time = &metav1.Time{Time: *at}

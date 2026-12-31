@@ -861,8 +861,8 @@ func TestAWriterThatDeletesItsOwnEntryIsStillReportedEnvtest(t *testing.T) {
 		return out
 	})
 	for _, entry := range e.deployment(t, name).ManagedFields {
-		if entry.Manager == foreignEnvtestManager && entry.FieldsV1 != nil && strings.Contains(string(entry.FieldsV1.Raw), foreignEnvtestSidecar) {
-			t.Fatalf("the intruder's entry still names the sidecar: %s", entry.FieldsV1.Raw)
+		if entry.Manager == foreignEnvtestManager && entry.FieldsV1 != nil && strings.Contains(string(entry.FieldsV1.GetRawBytes()), foreignEnvtestSidecar) {
+			t.Fatalf("the intruder's entry still names the sidecar: %s", entry.FieldsV1.GetRawBytes())
 		}
 	}
 	e.reconcile(t, "entry deleted")
