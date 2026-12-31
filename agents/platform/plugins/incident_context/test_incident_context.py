@@ -585,7 +585,7 @@ class ApplyOnlyUnderAReportThatOffersAFixTest(unittest.TestCase):
         # Kept under a2a-triage exactly when labelled actionable, as
         # lib.ActionableReport and kanban_notifier.actionable_report answer,
         # and acted on under a source on the apply list exactly then
-        # (a2a-triage is not on it yet).
+        # (kanban-triage and a2a-triage).
         self.assertTrue(TRIAGE_REPORTS["cases"])
         for case in TRIAGE_REPORTS["cases"]:
             with self.subTest(case["name"]):

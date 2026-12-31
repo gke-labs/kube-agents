@@ -89,12 +89,15 @@ func IsIncidentApply(text, report string) bool {
 }
 
 // IncidentApplyNamesOption reports whether text, a reply of an apply's shape,
-// names its option by the option's text: an option button's reply, led by
-// its label, or `apply`/`apply B` followed by `:` and option text. A bare
-// `apply`, or one naming a letter alone, names none, since the same reply
-// reads the same under any report with that letter.
-func IncidentApplyNamesOption(text string) bool {
-	if label, _, _, ok := triageButton(text); ok && label != "" {
+// names its option in report by the option's text: an option button's reply
+// whose label is that option's title in report (as IsIncidentApply reads
+// it), or `apply`/`apply B` followed by `:` and option text. A bare `apply`,
+// or one naming a letter alone, names none, since the same reply reads the
+// same under any report with that letter. So does text of the button's shape
+// whose label is no title in report ("yes — apply Option B"), which is read
+// as typed.
+func IncidentApplyNamesOption(text, report string) bool {
+	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
 		return true
 	}
 	cleaned := stripIncidentMarkup(stripStruck(text))

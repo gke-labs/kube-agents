@@ -236,9 +236,16 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 }
 
 // IncidentApplyNamesOption is true only of a reply that names its option's
-// text: a colon form with text, or an option button's reply with its label.
+// text in the report: a colon form with text, or an option button's reply
+// whose label is that option's title there. A label that is no title in the
+// report ("yes — apply Option B") names nothing, and the reply is read as
+// typed.
 func TestIncidentApplyNamesOptionOnlyForAColonOrLabelReply(t *testing.T) {
 	t.Parallel()
+	report := "## What to do\n" +
+		"- **Option A (Raise the memory limit):** edit the limit.\n" +
+		"- **Option B (Scale the deployment down):** set replicas to one.\n" +
+		"- **To authorize:** reply **'apply'**.\n"
 	for reply, want := range map[string]bool{
 		"apply":                                      false,
 		"apply Option B":                             false,
@@ -249,9 +256,13 @@ func TestIncidentApplyNamesOptionOnlyForAColonOrLabelReply(t *testing.T) {
 		"apply: Scale the deployment down":           true,
 		"**apply Option B: Scale it down**":          true,
 		"Scale the deployment down — apply Option B": true,
+		"yes — apply Option B":                       false,
+		"ok — apply":                                 false,
+		"please — apply Option B":                    false,
+		"Raise the memory limit — apply Option B":    false,
 		"what does Option B change?":                 false,
 	} {
-		if got := IncidentApplyNamesOption(reply); got != want {
+		if got := IncidentApplyNamesOption(reply, report); got != want {
 			t.Errorf("IncidentApplyNamesOption(%q) = %v, want %v", reply, got, want)
 		}
 	}

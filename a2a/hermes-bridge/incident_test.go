@@ -1174,6 +1174,10 @@ func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(
 		{"letter alone under a later relay", storedTriageReport, "apply Option B", "refused", ""},
 		{"bare apply under a later relay", storedTriageReport, "apply", "refused", ""},
 		{"letter the stored report lacks", storedTriageReport, "apply Option C", "refused", ""},
+		// A lead that is no option's title is read as typed: a letter
+		// alone, refused the same way.
+		{"lead that is no title", storedTriageReport, "yes — apply Option B", "refused", ""},
+		{"lead that is no title", storedTriageReport, "ok — apply", "refused", ""},
 		// Under a relay of the stored report itself, the same replies are
 		// acted on, as before.
 		{"identical relay", storedTriageReport, "apply Option B", "stored", storedTriageReport},

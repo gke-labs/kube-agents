@@ -267,7 +267,7 @@ func (b *Bridge) attachPushedReport(ctx context.Context, sessionID string, env *
 			switch {
 			case found && !lib.IncidentOffersFix(incident.source, incident.report):
 				return b.refuseIncidentApply(env, sessionID, key, incident.source, prompt)
-			case found && otherReport && !lib.IncidentApplyNamesOption(prompt):
+			case found && otherReport && !lib.IncidentApplyNamesOption(prompt, incident.report):
 				b.cfg.Logger.Info("apply not acted on: it names no option of the thread's stored triage report by its title",
 					"task", env.TaskID, "session", sessionID, "conversation", key, incidentSourceLogKey, incident.source)
 				return lib.IncidentApplyNotStoredOptionReply(prompt, incident.report)
