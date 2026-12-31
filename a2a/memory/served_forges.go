@@ -161,8 +161,10 @@ func configuredServedForgePaths() (map[string]forgePathRule, error) {
 // are "<provider>:<host>" strings in served_forges's shape and whose values
 // are an array of strings or null. Anything else is errServedForgePathsShape.
 // null and an empty array are the whole host, as the broker reads them. An
-// entry the provider's constructor would refuse is no prefix: the broker
-// would not build that forge, so nothing it might have admitted counts.
+// entry forgeAllowedPrefix can't read is no prefix, and the forge's other
+// entries still count. Where the provider's constructor would refuse that
+// entry, the broker doesn't start (build_forges raises), so it serves
+// nothing at all.
 func parseServedForgePaths(raw []byte) (map[string]forgePathRule, error) {
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {

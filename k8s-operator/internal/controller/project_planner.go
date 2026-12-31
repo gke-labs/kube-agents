@@ -76,8 +76,10 @@ func gatewayAsksProjectMemory(agent *agentv1alpha1.PlatformAgent) bool {
 
 // withGatewayProjectRecall gives the gateway container what the project
 // memory recall reads, only when it runs (gatewayAsksProjectMemory): the
-// planner's name, and the managed and project repository lists it checks a
-// record's sources against (the planner reads both). An install that names
+// planner's name, the managed and project repository lists it checks a
+// record's sources against (the planner reads both), and the github_host,
+// served_forges and served_forge_paths keys that say which of their entries
+// the broker's gate can match. An install that names
 // no planner renders the gateway it had. Both lists are optional: a
 // ConfigMap without one is an empty list, so a pr or issue source passes
 // only on a list that names its repository.
