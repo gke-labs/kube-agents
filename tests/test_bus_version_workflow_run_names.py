@@ -9,10 +9,19 @@ real-binary run with every row still green (#8660). This reads each step's
 list and packages, and fails on a name with no `func <Name>(t *testing.T)` in
 a `_test.go` file of those packages that a Linux runner builds, and on a
 `-run` it can't read.
+
+The operator step runs a second list only on a row whose version is at or
+above the operator's one-to-three floor (`GROW_FLOOR`, the operator's
+a2aBusGrowFloor): the one-to-three restore tests, whose restore-then-raise can
+crash a server below it, and which the operator refuses there. This also
+checks which tests each matrix row runs: every row runs the floor's own
+real-server test, a row below the floor runs no restore-then-raise test, and
+a row at or above it runs them all.
 """
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import unittest
@@ -21,6 +30,18 @@ import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "bus-nats-server-versions.yml"
+_IMAGES = _REPO_ROOT / "images.json"
+_OPERATOR_STEP = "Run the operator's bus tests"
+_FLOOR_GO = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_bus_grow_floor.go"
+_PIN_GO = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_a2a_manifests.go"
+# The tests that restore a stream at one replica and raise it to three on a
+# real server, and the floor's own real-server test that stands in for them
+# below the floor.
+_GROW_RESTORE_TESTS = {"TestOneToThreeKeepsTheBus", "TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid"}
+_GROW_FLOOR_TEST = "TestTheGrowFloorReadsRealServersAtTheirVersion"
+_GO_FLOOR = re.compile(r"a2aBusGrowFloor = a2aBusServerVersion\{Major: (\d+), Minor: (\d+), Patch: (\d+)\}")
+_GO_PIN = re.compile(r'^\s*defaultA2ANATSImage\s*=\s*"[^":]+:(\d+\.\d+\.\d+)', re.MULTILINE)
+_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 
 # go test -count=3 -run '^(TestA|TestB)$' \
 #   ./pkg/ ./other/
@@ -75,6 +96,57 @@ def _run_lists() -> list[tuple[str, pathlib.Path, list[str], list[pathlib.Path]]
             packages = [module / p for p in _PACKAGE.findall(cmd[names.end() :])]
             found.append((step.get("name", "?"), module, names.group("names").split("|"), packages))
     return found
+
+
+def _operator_step() -> dict:
+    for step in _steps():
+        if step.get("name") == _OPERATOR_STEP:
+            return step
+    raise AssertionError(f"no step named {_OPERATOR_STEP!r}")
+
+
+def _operator_lists() -> tuple[set[str], set[str]]:
+    """(the list every row runs, the list only a row at or above the floor
+    runs). The second is the go test inside the step's floor comparison."""
+    run = _operator_step()["run"]
+    gated_at = run.find("$GROW_FLOOR")
+    if gated_at < 0:
+        raise AssertionError(f"{_OPERATOR_STEP}: no comparison against $GROW_FLOOR")
+    always, gated = set(), set()
+    for cmd in _go_test_commands(run[:gated_at]):
+        always |= set(_RUN_LIST.search(cmd).group("names").split("|"))
+    for cmd in _go_test_commands(run[gated_at:]):
+        gated |= set(_RUN_LIST.search(cmd).group("names").split("|"))
+    return always, gated
+
+
+def _version(v: str) -> tuple[int, int, int]:
+    m = _VERSION.match(v)
+    if m is None:
+        raise AssertionError(f"{v!r} is not a version")
+    return tuple(int(g) for g in m.groups())
+
+
+def _workflow_floor() -> tuple[int, int, int]:
+    return _version(str(_operator_step()["env"]["GROW_FLOOR"]))
+
+
+def _matrix_versions() -> set[tuple[int, int, int]]:
+    """The versions hack/nats-server-bin.sh --matrix lists: the pin and each
+    A2A_NATS_HOP_IMAGES entry in images.json."""
+    pin = _GO_PIN.search(_PIN_GO.read_text(encoding="utf-8"))
+    if pin is None:
+        raise AssertionError(f"no defaultA2ANATSImage with a version tag in {_PIN_GO.relative_to(_REPO_ROOT)}")
+    versions = {_version(pin.group(1))}
+    for image in json.loads(_IMAGES.read_text(encoding="utf-8"))["images"]:
+        if image.get("override") == "A2A_NATS_HOP_IMAGES":
+            versions.add(_version(image["tag"]))
+    return versions
+
+
+def _runs_on(version: tuple[int, int, int]) -> set[str]:
+    always, gated = _operator_lists()
+    return always | gated if version >= _workflow_floor() else always
 
 
 def _name_builds_on_linux(filename: str) -> bool:
@@ -146,6 +218,42 @@ class BusVersionWorkflowRunNamesTest(unittest.TestCase):
         _, _, names, packages = _run_lists()[0]
         self.assertTrue(_defined(names[0], packages))
         self.assertFalse(_defined(names[0] + "Typo", packages))
+
+    def test_the_workflow_floor_is_the_operators(self):
+        m = _GO_FLOOR.search(_FLOOR_GO.read_text(encoding="utf-8"))
+        self.assertIsNotNone(m, f"no a2aBusGrowFloor in {_FLOOR_GO.relative_to(_REPO_ROOT)}")
+        self.assertEqual(_workflow_floor(), tuple(int(g) for g in m.groups()))
+
+    def test_the_operator_step_splits_its_list_at_the_floor(self):
+        always, gated = _operator_lists()
+        self.assertEqual(gated, _GROW_RESTORE_TESTS, "the floor-gated list holds exactly the restore-then-raise tests")
+        self.assertFalse(always & _GROW_RESTORE_TESTS, "a restore-then-raise test runs on every row, below the floor too")
+        self.assertIn(_GROW_FLOOR_TEST, always)
+
+    def test_each_matrix_row_runs_its_own_list(self):
+        floor = _workflow_floor()
+        versions = _matrix_versions()
+        self.assertTrue(any(v < floor for v in versions), "no row below the floor: the floor-gated list is never skipped")
+        self.assertTrue(any(v >= floor for v in versions), "no row at or above the floor: the restore tests never run")
+        for v in sorted(versions):
+            names = _runs_on(v)
+            with self.subTest(version=".".join(map(str, v))):
+                self.assertIn(_GROW_FLOOR_TEST, names)
+                if v < floor:
+                    self.assertFalse(names & _GROW_RESTORE_TESTS, "a row below the floor runs a restore-then-raise test")
+                else:
+                    self.assertLessEqual(_GROW_RESTORE_TESTS, names, "a row at or above the floor misses a restore-then-raise test")
+        self.assertFalse(_runs_on((2, 11, 17)) & _GROW_RESTORE_TESTS)
+        self.assertLessEqual(_GROW_RESTORE_TESTS, _runs_on((2, 12, 15)))
+
+    def test_a_missing_gated_name_is_caught(self):
+        """The check reaches the floor-gated list: each of its names is
+        found, and a made-up one is not."""
+        packages = _run_lists()[0][3]
+        _, gated = _operator_lists()
+        for name in gated:
+            self.assertTrue(_defined(name, packages), name)
+            self.assertFalse(_defined(name + "Typo", packages))
 
     def test_a_file_built_off_linux_does_not_count(self):
         self.assertFalse(_builds_on_linux("//go:build !linux\n\npackage gateway\n"))
