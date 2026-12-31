@@ -2161,6 +2161,8 @@ func TestARetryRerunsTheWayBack(t *testing.T) {
 func TestOnlyAnAbandonNamingTheRunLiftsAFailedFreeze(t *testing.T) {
 	t.Setenv(operatorImageEnvVar, "registry.example/operator:v1")
 	m := failedRig(t, busMigrationGrow, busMigrationRollbackRestoring, 1)
+	// The new run below starts only over servers the one-to-three floor reads.
+	busServersAtThePin(t, m.cl, m.r, m.agent)
 	frozen := func() bool { return busMigrationFreezeActive(m.agent) && busMigrationHoldsProvision(m.agent) }
 	m.pass(busMigrationFailed, 1)
 	if !frozen() {
@@ -3039,6 +3041,7 @@ func singleServerAskedForThree(t *testing.T, onStatusPatch func(client.Client, c
 		},
 	})
 	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), Recorder: record.NewFakeRecorder(16), busStreamState: emptyBusStreams}
+	busServersAtThePin(t, base, r, agent)
 	return agent, base, r
 }
 

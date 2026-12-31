@@ -981,6 +981,7 @@ func TestTheBusServerCountIsStickyAndAChangeStartsAMigration(t *testing.T) {
 			agent.Status.BusReplicas = tc.recorded
 			r := &PlatformAgentReconciler{Client: fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build(), Scheme: setupScheme(), Recorder: record.NewFakeRecorder(8),
 				busStreamState: emptyBusStreams}
+			busServersAtThePin(t, r.Client, r, agent)
 			setBusProvisionedCondition(agent, true, "provision-job", metav1.Now()) // an existing, provisioned bus
 			if err := r.resolveA2ABusReplicas(ctx, agent); err != nil {
 				t.Fatal(err)
@@ -1530,11 +1531,14 @@ func TestStrayClaimsDoNotOutvoteTheRecordedServerCount(t *testing.T) {
 			// migrates from; the stray claims never decide it.
 			run := agent.Status.BusMigration
 			switch {
-			case tc.spec != nil && *tc.spec != int(tc.want):
-				wantLeg := busMigrationGrow
-				if *tc.spec < int(tc.want) {
-					wantLeg = busMigrationShrink
+			case tc.spec != nil && *tc.spec > int(tc.want):
+				// One server to three with no StatefulSet: no server to read
+				// for the floor (a2aBusGrowFloor), so the run waits.
+				if run != nil {
+					t.Errorf("a field asking %d of a %d-server bus with no StatefulSet started %+v, want it held", *tc.spec, tc.want, run)
 				}
+			case tc.spec != nil && *tc.spec != int(tc.want):
+				wantLeg := busMigrationShrink
 				if run == nil || busMigrationLeg(run.Leg) != wantLeg {
 					t.Errorf("a field asking %d of a %d-server bus: migration %+v, want leg %s", *tc.spec, tc.want, run, wantLeg)
 				}
@@ -1675,7 +1679,10 @@ func TestAFieldChangeStartsAMigration(t *testing.T) {
 		{"three to one over a deleted cluster's claims", 1, func(a *agentv1alpha1.PlatformAgent) []client.Object {
 			return []client.Object{claim(a, 0), claim(a, 1)}
 		}, 3, busMigrationShrink},
-		{"one to three over a deleted single server's claim", 3, func(a *agentv1alpha1.PlatformAgent) []client.Object { return []client.Object{claim(a, 0)} }, 1, busMigrationGrow},
+		// With no StatefulSet there are no servers to read, so nothing says
+		// they are at the one-to-three floor (a2aBusGrowFloor): the run
+		// waits until the StatefulSet is back and its server answers.
+		{"one to three over a deleted single server's claim waits for its server", 3, func(a *agentv1alpha1.PlatformAgent) []client.Object { return []client.Object{claim(a, 0)} }, 1, ""},
 		{"the count it runs", 3, func(a *agentv1alpha1.PlatformAgent) []client.Object { return []client.Object{sts(a, 3)} }, 3, ""},
 		{"a new bus takes the field", 1, func(*agentv1alpha1.PlatformAgent) []client.Object { return nil }, 1, ""},
 	} {
@@ -1684,6 +1691,7 @@ func TestAFieldChangeStartsAMigration(t *testing.T) {
 			agent.Generation = 4
 			agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{BusReplicas: ptr.To(tc.spec)}}
 			r := &PlatformAgentReconciler{Client: fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append([]client.Object{agent}, tc.objects(agent)...)...).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build(), Scheme: setupScheme(), Recorder: record.NewFakeRecorder(8), busStreamState: emptyBusStreams}
+			busServersAtThePin(t, r.Client, r, agent)
 			setBusProvisionedCondition(agent, true, "provision-job", metav1.Now()) // an existing, provisioned bus
 			if err := r.resolveA2ABusReplicas(ctx, agent); err != nil {
 				t.Fatal(err)
@@ -2004,6 +2012,7 @@ func TestAStreamOverItsCapRefusesAGrowBeforeTheFreeze(t *testing.T) {
 				busStreamState: func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
 					return tc.streams, tc.readErr
 				}}
+			busServersAtThePin(t, r.Client, r, agent)
 			setBusProvisionedCondition(agent, true, "provision-job", metav1.Now()) // an existing, provisioned bus
 			if err := r.resolveA2ABusReplicas(context.Background(), agent); err != nil {
 				t.Fatal(err)
