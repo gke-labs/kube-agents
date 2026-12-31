@@ -28,6 +28,9 @@ const (
 	// connection was down never arrives; a re-read bounds how long the
 	// gateway routes on a stale card to this.
 	directoryResyncInterval = 5 * time.Minute
+	// logCardNamedAsFixedAddressee is the log message for a card the feed
+	// does not take because its name is targetPlatform.
+	logCardNamedAsFixedAddressee = "profile card refused: the name is a fixed addressee"
 )
 
 // agentsWildcard is every profile's card subject: profile names are one
@@ -39,6 +42,12 @@ var agentsWildcard = lib.AgentSubject("*")
 // subject for what was there before it subscribed. A profile the live feed
 // has spoken for since the subscription began is not overwritten by the
 // read, which may have fetched an older card.
+//
+// The feed takes no card named targetPlatform, the gateway's fixed
+// addressee: a plain turn to it and a delegation to it take the fixed route,
+// which reads no card, and a request that names it as a profile is refused
+// as an unknown profile. A tombstone under that name still passes, since it
+// only deletes.
 type directoryFeed struct {
 	dir *profileDirectory
 	log interface {
@@ -70,6 +79,10 @@ func (f *directoryFeed) apply(subject string, raw []byte, fromLive bool) bool {
 		card = &lib.AgentCard{}
 		if err := json.Unmarshal(env.Payload, card); err != nil || card.Name != profile {
 			f.log.Warn("profile card refused", "subject", subject, "name", card.Name, "err", err)
+			return false
+		}
+		if profile == targetPlatform {
+			f.log.Warn(logCardNamedAsFixedAddressee, "subject", subject, "name", profile)
 			return false
 		}
 	}

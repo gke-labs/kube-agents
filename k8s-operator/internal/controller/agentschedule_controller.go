@@ -1636,7 +1636,7 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 			meta.SetStatusCondition(&st.Conditions, metav1.Condition{
 				Type: agentv1alpha1.AgentScheduleConditionSubmitted, Status: metav1.ConditionFalse,
 				Reason: agentScheduleReasonHermesStillRunning, ObservedGeneration: sched.Generation,
-				Message: "held: Hermes cron still runs this job, so this run wasn't submitted; it's submitted once the job yields (spec.schedules.hermesCron Disabled in effect, the job in the yield list) or Hermes cron is removed",
+				Message: "held: Hermes cron still runs this job, so this run wasn't submitted; it's submitted once the job yields (spec.schedules.hermesCron Disabled in effect, the job in the yield list) or Hermes cron is removed and this install no longer runs it",
 			})
 			pass.count(agentScheduleSkipsTotal.WithLabelValues(sched.Name, agentScheduleSkipHermesStillRunning))
 			if p.RunNow != "" && r.Recorder != nil {
@@ -2074,7 +2074,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		// a reason admission doesn't mirror: it stops firing, so its Hermes
 		// copy runs again, until the profile, the install or the schedule
 		// changes.
-		return agentScheduleReasonMigratedRunRefused, migratedRefusedMessage(sched), nil
+		return agentScheduleReasonMigratedRunRefused, migratedRefusedMessage(sched, agent), nil
 	case migrated && migratedClusterProblem(&profile, sched.Spec.Parameters) != "":
 		// A migrated run gets no report credential, so the gateway refuses
 		// one whose route names no cluster. Admitted, it would stand its

@@ -701,3 +701,92 @@ def test_the_lease_restore_after_a_crash_waits_on_the_bus_too(chart):
     fake.rollout_fail = {f"statefulset/{NAME}-a2a-nats"}
     with pytest.raises(ws.WatcherSubmitError, match="a2a-nats did not finish its rollout"):
         _run(ws.restore, fake, chart)
+
+
+@pytest.mark.parametrize("step", ["apply", "restore"])
+def test_settle_retries_a_transient_workloads_read_while_waiting_for_new_templates(chart, step):
+    fake = FakeInstall()
+    if step == "restore":
+        _run(ws.apply, fake, chart)
+        fake.rollouts = []
+    # Fail the first `get deployment -o` read after the upgrade (inside _settle),
+    # then answer normally so the retry observes every rolling workload moved.
+    upgrades_before = len(fake.upgrades)
+    failed_once = False
+    real_kubectl = fake.kubectl
+
+    def flaky_kubectl(*args):
+        nonlocal failed_once
+        if (
+            not failed_once
+            and len(fake.upgrades) > upgrades_before
+            and args[:3] == ("get", "deployment", "-o")
+        ):
+            failed_once = True
+            return _done(args, rc=1, stderr="Client.Timeout exceeded while awaiting headers")
+        return real_kubectl(*args)
+
+    fake.kubectl = flaky_kubectl
+    slept = []
+    assert (
+        getattr(ws, step)(
+            fake.install(),
+            chart,
+            DIGEST,
+            sleep=slept.append,
+            clock=lambda: len(slept) * ws.POLL_SECONDS,
+            log=lambda _m: None,
+        )
+        == 0
+    )
+    assert failed_once
+    assert slept == [ws.POLL_SECONDS]
+    assert sorted(fake.rollouts) == ROLLING
+
+
+def test_settle_fails_at_deadline_when_workloads_reads_never_recover(chart):
+    fake = FakeInstall()
+    real_kubectl = fake.kubectl
+
+    def broken_kubectl(*args):
+        if fake.upgrades and args[:3] == ("get", "deployment", "-o"):
+            return _done(args, rc=1, stderr="the server was unable to return a response")
+        return real_kubectl(*args)
+
+    fake.kubectl = broken_kubectl
+    slept = []
+    with pytest.raises(
+        ws.WatcherSubmitError,
+        match="could not read workloads.*the server was unable to return a response",
+    ):
+        ws.apply(
+            fake.install(),
+            chart,
+            DIGEST,
+            sleep=slept.append,
+            clock=lambda: len(slept) * ws.POLL_SECONDS,
+            log=lambda _m: None,
+        )
+    assert len(slept) * ws.POLL_SECONDS >= ws.SETTLE_SECONDS
+    assert fake.rollouts == []
+
+
+def test_settle_reports_unmoved_workloads_after_a_transient_read_recovers(chart):
+    fake = FakeInstall()
+    stuck = f"statefulset/{NAME}-a2a-nats"
+    fake.stuck = {stuck}
+    failed_once = False
+    real_kubectl = fake.kubectl
+
+    def flaky_kubectl(*args):
+        nonlocal failed_once
+        if not failed_once and fake.upgrades and args[:3] == ("get", "deployment", "-o"):
+            failed_once = True
+            return _done(args, rc=1, stderr="Client.Timeout exceeded while awaiting headers")
+        return real_kubectl(*args)
+
+    fake.kubectl = flaky_kubectl
+    with pytest.raises(ws.WatcherSubmitError, match=f"{stuck} did not take a new template"):
+        _run(ws.apply, fake, chart)
+    assert failed_once
+    assert stuck not in fake.rollouts
