@@ -39,7 +39,7 @@ Fields, each on one line (a report of several lines writes each line break
 as ``\\n``):
 
 - ``source:`` (required, once): the stored rows' source, one of
-  :data:`SOURCES`, the sources the door takes for a durable plant
+  :data:`SOURCES`, each one the door takes for a durable plant
   (``lib.IncidentApplySources`` in ``a2a/lib/incidentoffers.go``). A missing
   or unknown source is refused when the case is read.
 - ``report:`` (required, one or more): a report to plant, in order.
@@ -78,8 +78,9 @@ _FIELDS = ("source", "report", "reply")
 _REQUIRED_FIELDS = ("source", "report", "reply")
 #: The one field that may repeat: each line is one plant, in order.
 _REPEATED_FIELD = "report"
-#: The sources a durable plant takes: ``lib.IncidentApplySources``
-#: (``a2a/lib/incidentoffers.go``). A test holds this list to the Go source.
+#: The sources the directive offers, each one a durable plant takes
+#: (``lib.IncidentApplySources`` in ``a2a/lib/incidentoffers.go``). A test
+#: holds each to the Go source.
 SOURCES = ("kanban-triage",)
 
 

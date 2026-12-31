@@ -97,10 +97,11 @@ def test_a_malformed_case_is_refused(prompt):
         thread_plant.parse(prompt)
 
 
-def test_the_sources_are_the_gateways_apply_sources():
-    """The bench cannot import the gateway, so the Go source is read: the
-    sources the directive takes are the ones the door stores a durable plant
-    under."""
+def test_the_sources_are_among_the_gateways_apply_sources():
+    """The bench cannot import the gateway, so the Go source is read: each
+    source the directive takes is one the door stores a durable plant under.
+    The gateway's list may hold more than the directive offers, so a source
+    added there needs no bench change until a case wants it."""
     offers = (LIB / "incidentoffers.go").read_text(encoding="utf-8")
     listed = re.search(r"^var incidentApplySources = \[\]string\{(.*)\}$", offers, re.MULTILINE)
     assert listed is not None
@@ -108,7 +109,8 @@ def test_the_sources_are_the_gateways_apply_sources():
     consts = (LIB / "cardsource.go").read_text(encoding="utf-8")
     values = [re.search(rf'^const {name} = "([^"]+)"$', consts, re.MULTILINE) for name in names]
     assert all(values), names
-    assert tuple(v.group(1) for v in values if v) == thread_plant.SOURCES
+    assert thread_plant.SOURCES
+    assert set(thread_plant.SOURCES) <= {v.group(1) for v in values if v}
 
 
 def test_the_conversation_is_the_doors_thread_form():
