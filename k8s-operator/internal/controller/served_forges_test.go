@@ -157,6 +157,48 @@ func TestTheGitopsStateConfigMapCarriesServedForgesForAPlannerAlone(t *testing.T
 	}
 }
 
+// TestServedForgePathsMatchTheSharedRows holds servedForgePathsJSON to the
+// served_paths column of tests/data/served_forge_keys.json, for the forge
+// configuration of each row: each forge's allowedPaths as the broker is
+// handed them, or null. The broker's parse is held to the same rows'
+// broker column (agents/platform/scripts/test_credential_proxy.py), and the
+// gateway reads the value back to the gateway column.
+func TestServedForgePathsMatchTheSharedRows(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "tests", "data", "served_forge_keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases []struct {
+			Name   string                      `json:"name"`
+			Forges []agentv1alpha1.BrokerForge `json:"forges"`
+			Paths  map[string][]string         `json:"served_paths"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	checked, restricted := 0, 0
+	for _, c := range doc.Cases {
+		if c.Paths == nil {
+			continue
+		}
+		want, _ := json.Marshal(c.Paths)
+		if got := servedForgePathsJSON(c.Forges); got != string(want) {
+			t.Errorf("%s: servedForgePathsJSON = %s, want %s", c.Name, got, want)
+		}
+		for _, paths := range c.Paths {
+			if paths != nil {
+				restricted++
+			}
+		}
+		checked++
+	}
+	if checked < 9 || restricted < 8 {
+		t.Fatalf("%d rows with a served_paths value (%d restricted forges), want the whole table", checked, restricted)
+	}
+}
+
 // Every forge servedForgesJSON names has a served_forge_paths entry, null
 // where it carries no allowedPaths, and a second forge at an entry keeps the
 // first's.

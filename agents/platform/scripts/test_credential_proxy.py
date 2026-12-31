@@ -9144,11 +9144,12 @@ class ManagedRepositoryGateTest(unittest.TestCase):
 
     def test_the_gate_admits_the_broker_column_of_the_served_forges_table(self):
         # tests/data/served_forge_keys.json: the forges built from each row's
-        # configuration, and the managed list read through the gate. The
-        # gateway is held to the gateway column of the same rows
-        # (a2a/memory/served_forges_test.go) and the operator's served_forges
-        # value to served, so a forge the broker isn't handed is a repository
-        # neither side counts.
+        # configuration, and the managed list read through each forge's parse
+        # and then the gate, as a request is. The gateway is held to the
+        # gateway column of the same rows (a2a/memory/served_forges_test.go)
+        # and the operator's served_forges and served_forge_paths values to
+        # served and served_paths, so a forge the broker isn't handed, or a
+        # path outside its allowedPaths, is a repository neither side counts.
         import gitops_workspace
 
         path = Path(__file__).resolve().parents[3] / "tests" / "data" / "served_forge_keys.json"
@@ -9168,6 +9169,8 @@ class ManagedRepositoryGateTest(unittest.TestCase):
                 served = sorted({f"{forge.name}:{forge.hosts[0]}" for forge in registry.forges})
                 if case["served"] is not None:
                     self.assertEqual(case["served"], served)
+                if case["served_paths"] is not None:
+                    self.assertEqual(sorted(case["served_paths"]), served)
                 with mock.patch.object(gitops_workspace, "get_managed_repo_entries", return_value=case["entries"]), \
                         mock.patch.object(gitops_workspace, "github_host", return_value=case["github_host"]), \
                         mock.patch.object(credential_proxy, "_managed_repository_cache", None), \
@@ -9178,10 +9181,22 @@ class ManagedRepositoryGateTest(unittest.TestCase):
                     admitted = sorted(
                         credential_proxy._repository_key(repo, forge)
                         for forge in registry.forges
-                        for repo in paths
-                        if credential_proxy.repository_is_managed(repo, forge)
+                        for repo in (self._parsed_on(forge, path) for path in paths)
+                        if repo is not None and credential_proxy.repository_is_managed(repo, forge)
                     )
                 self.assertEqual(case["broker"], admitted)
+
+    @staticmethod
+    def _parsed_on(forge, path):
+        """What ``forge.parse`` makes of ``path``, or None where it refuses it.
+
+        A path outside the forge's allowedPaths is refused here, with 403
+        REPOSITORY_NOT_ALLOWED, before the gate is asked.
+        """
+        try:
+            return forge.parse(path)
+        except credential_proxy.providers.WorkspaceError:
+            return None
 
     def test_a_provider_this_install_did_not_build_is_refused_not_defaulted(self):
         # Review finding: an unknown provider used to fall back to the one

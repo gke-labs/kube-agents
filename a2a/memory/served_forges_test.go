@@ -11,8 +11,8 @@ import (
 
 // TestServedForgesMatchTheSharedRows reads the gateway column of
 // tests/data/served_forge_keys.json: managed_repos, github_host and the
-// operator's served_forges written to disk and read through
-// ConfiguredManagedRepos. The broker column is the gate's own answer
+// operator's served_forges and served_forge_paths written to disk and read
+// through ConfiguredManagedRepos. The broker column is the gate's own answer
 // (agents/platform/scripts/test_credential_proxy.py), and the operator's
 // value is held to served (k8s-operator/internal/controller). The gateway
 // never counts a key the gate doesn't match, and counts every one it does
@@ -27,6 +27,7 @@ func TestServedForgesMatchTheSharedRows(t *testing.T) {
 			Name       string            `json:"name"`
 			GitHubHost string            `json:"github_host"`
 			Served     []string          `json:"served"`
+			Paths      json.RawMessage   `json:"served_paths"`
 			Entries    []json.RawMessage `json:"entries"`
 			Broker     []string          `json:"broker"`
 			Gateway    []string          `json:"gateway"`
@@ -35,7 +36,7 @@ func TestServedForgesMatchTheSharedRows(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Cases) < 6 {
+	if len(doc.Cases) < 11 {
 		t.Fatalf("%d rows, want the whole table", len(doc.Cases))
 	}
 	for _, c := range doc.Cases {
@@ -56,8 +57,11 @@ func TestServedForgesMatchTheSharedRows(t *testing.T) {
 			if c.Served != nil {
 				served, _ := json.Marshal(c.Served)
 				write(servedForgesStateKey, served)
-				if !slices.Equal(c.Gateway, c.Broker) {
-					t.Errorf("with served_forges written, the gateway column %v isn't the broker's %v", c.Gateway, c.Broker)
+			}
+			if string(c.Paths) != jsonNull && len(c.Paths) > 0 {
+				write(servedForgePathsStateKey, c.Paths)
+				if c.Served != nil && !slices.Equal(c.Gateway, c.Broker) {
+					t.Errorf("with served_forges and served_forge_paths written, the gateway column %v isn't the broker's %v", c.Gateway, c.Broker)
 				}
 			}
 			for _, key := range c.Gateway {
