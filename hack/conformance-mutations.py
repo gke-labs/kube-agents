@@ -3575,7 +3575,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-managed-key-unserved-forge-counted",
         "a2a/memory/project_query_client.go",
-        ("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil", "\treturn keys, nil"),
+        ("\t\treturn !served[repoKeyForge(key)] || !servedForgePathAllows(paths, key)\n",
+         "\t\treturn !servedForgePathAllows(paths, key)\n"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "count every managed key, whatever forge it names -- an entry typed "
         "for a forge the install doesn't serve, or at a host its forge isn't "
