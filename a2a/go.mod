@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/bwmarrin/discordgo v0.29.0
 	github.com/go-steer/core-agent/v3 v3.3.2
-	github.com/go-steer/core-models v0.17.3
+	github.com/go-steer/core-models v0.17.4
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/modelcontextprotocol/go-sdk v1.9.1
@@ -29,7 +29,7 @@ require (
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
 	google.golang.org/adk/v2 v2.11.0
-	google.golang.org/genai v1.82.0
+	google.golang.org/genai v1.85.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4

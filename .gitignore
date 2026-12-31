@@ -129,3 +129,6 @@ tests/scale/kwok/results/
 
 # The replay proxy's base-commit build context (hack/ci-env.sh stage_replay_proxy_base).
 .replay-proxy-base/
+
+# The fleet mock binary `go build` writes in mocks/fleet.
+/mocks/fleet/fleet
