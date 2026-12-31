@@ -162,6 +162,18 @@ Inject transport only, as the stop directives are. The stored row is the hermes-
 the platform front door reads, so a case using this directive declares `requires_route: platform`;
 the reply-under-a-report journey's session-door case plants through the gateway instead.
 
+A first line of `[bench:reply-in-planted-thread]`, with a `source:` line, one or more `report:` lines and a
+`reply:` line under it, plants each report in the order written into a fresh inject thread (`inject:thread/<id>`)
+through the inject door's plant route as a durable plant under that source, then sends the reply as the thread's
+opening turn with no `replyTo` ([`bench/kube_agents_bench/thread_plant.py`](../../bench/kube_agents_bench/thread_plant.py)).
+Each plant writes the thread's one stored row in turn under the gateway's store rule, so which report the turn
+carries, and which one an apply is judged against, is the gateway's to decide. A case can plant a report that offers
+no fix and then one with options to grade that rule. `source:` must be one the door stores a durable plant under (`lib.IncidentApplySources`); a
+missing or unknown source is refused when the case is read. The case's objectives grade the answer. The harness
+writes `harness_report_planted` for each plant, kept on a run that ends early, and a plant the door refuses or
+doesn't store is infrastructure. The thread key must fit the door's 128-rune key limit (`thread/` takes 7 of it), so a
+case id too long for it is refused before anything is sent. Inject transport only.
+
 A first line of `[bench:reply-under-planted-report]`, with `report:`, `reply:`, `fact1:` and `fact2:`
 lines under it, plants the report into a fresh conversation through the inject door's eval-only route, the
 way the notify route posts a scheduled report, then sends the reply as the conversation's first human turn

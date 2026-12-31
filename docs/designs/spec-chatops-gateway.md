@@ -1803,7 +1803,8 @@ not be silent about it.
 - `POST /conversations/{key}/plant-report` puts a report on the conversation the way the
   `chat.notify` route posts a scheduled report or a card's report into a thread, with no task or
   agent behind it, so an eval can send a human turn under a report the answering session never
-  produced (the bench's `[bench:reply-under-planted-report]`). The body is `{"text": ...}`, held
+  produced (the bench's `[bench:reply-under-planted-report]`, and `[bench:reply-in-planted-thread]`, which sends
+  `durable` and `source`). The body is `{"text": ...}`, held
   to a `pushedReport` part's cap. The door appends one relayed entry marked `report` and `kept`,
   keeps the text, in a cache of its own apart from the notify route's kept reports so a plant can never evict a real conversation's, under a root it mints (`planted-<hex>`, a task id's shape that names no task),
   and answers `{"conversation", "root", "messageId"}`; a turn whose `replyTo` names that root

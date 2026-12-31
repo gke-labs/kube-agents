@@ -262,7 +262,7 @@ from devops_bench.agents.result import empty_tokens
 from kube_agents_bench import console_transport as console
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, console_directive, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, transcript, worker_memory, worker_trajectory
+from kube_agents_bench import a2a_door, board, board_seed, burst_reads, card_wake, chat_shape, console_directive, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, multi_conversation, option_click, planted_report, prior_prs, profile_hook, pushed_report, scratch_reads, session_cap, session_trajectory, stop_hook, templated_reply, thread_plant, transcript, worker_memory, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -3863,6 +3863,7 @@ _KNOWN_DIRECTIVES = (
     burst_reads.DIRECTIVE,
     planted_report.DIRECTIVE,
     option_click.DIRECTIVE,
+    thread_plant.DIRECTIVE,
 )
 # Directives this harness once acted on and no longer does, each with what the
 # case should say instead: still refused as unknown, but with a reason that
@@ -5641,6 +5642,10 @@ class KubeAgentsHarness(AgentHarness):
             result = self._execute_option_click(prompt)
             _fold_worker_total(result.tokens)
             return result
+        if thread_plant.is_thread_plant(prompt):
+            result = self._execute_thread_plant(prompt)
+            _fold_worker_total(result.tokens)
+            return result
         if stop_hook.is_card_wait(prompt):
             # Through the A2A door whatever the lane's transport: the door's
             # turns hold for their cards, which is what the case stops.
@@ -5752,6 +5757,90 @@ class KubeAgentsHarness(AgentHarness):
             # in the eval's parallel first phase, where a sibling unit's session
             # is filing cards on the same board.
             self._clean_session_cards(str(getattr(transport, "context_id", "") or ""))
+
+    def _execute_thread_plant(self, prompt: str) -> AgentResult:
+        """A turn under durably planted reports (:mod:`thread_plant`): plant
+        each report, in order, into a fresh inject thread as a durable plant
+        with the case's source, then send the reply as the thread's opening
+        turn with no ``replyTo``, follow it, and wait for the cards of its
+        session. The plants' entries go ahead of the turn's, on a run that
+        ends early too, and the session's cards are cleaned up after the run
+        whatever its outcome (:meth:`_clean_session_cards`).
+
+        Infrastructure: another transport, or a plant the door refused or did
+        not store with its source; no later plant or turn is sent after one.
+        A thread key longer than the door takes is the case's own error.
+        """
+        try:
+            plant = thread_plant.parse(prompt)
+            delegation_timeout = _numeric_env("AGENT_DELEGATION_TIMEOUT", _DEFAULT_DELEGATION_TIMEOUT, float)
+            poll_interval = _numeric_env("AGENT_DELEGATION_POLL_INTERVAL", _DEFAULT_DELEGATION_POLL_INTERVAL, float)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        assert plant is not None
+        directive = thread_plant.DIRECTIVE
+        if _agent_transport() != TRANSPORT_INJECT:
+            return _infra_failure(
+                f"{directive}: it runs on {TRANSPORT_INJECT!r}, not AGENT_TRANSPORT={_agent_transport()!r}"
+            )
+        run_id, case_id, repetition = _inject_identity()
+        try:
+            # A key the door would refuse is the case's own authoring error.
+            conversation = thread_plant.conversation_key(run_id, case_id, repetition)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
+        _write_eval_run(_eval_run_record(run_id, case_id, repetition))
+        transport = _InjectPlantTransport(self, run_id, case_id, repetition)
+        planted: list[dict[str, Any]] = []
+
+        def _with_plants(result: AgentResult) -> AgentResult:
+            # Each plant the door stored keeps its entry, on a run that ends
+            # early too, ahead of the turn's own entries.
+            result.trajectory[:0] = planted
+            return result
+
+        context_id = ""
+        try:
+            for index, report in enumerate(plant.reports):
+                try:
+                    root = transport.plant_report(conversation, report, durable=True, source=plant.source)
+                except planted_report.PlantUnavailable as exc:
+                    return _with_plants(
+                        _infra_failure(
+                            f"{directive}: plant {index + 1} of {len(plant.reports)} on {conversation} failed: {exc}"
+                        )
+                    )
+                planted.append(thread_plant.planted_entry(TRANSPORT_INJECT, conversation, root, index, plant.source))
+            result = self._execute_inject(
+                plant.reply,
+                follow_up=_InjectFollowUp(
+                    conversation=conversation,
+                    run_id=run_id,
+                    case_id=case_id,
+                    repetition=repetition,
+                    suffix="",
+                    opening=True,
+                ),
+            )
+            context_id = str(result.metadata.get("context_id") or "")
+            if not result.metadata.get("task_id"):
+                # No task started: infrastructure, or the run's own error.
+                return _with_plants(result)
+            session_id = board.api_session_id(context_id) if context_id else ""
+            if session_id and delegation_timeout > _NO_DELEGATION_WAIT:
+                try:
+                    self._await_delegated_cards(
+                        result, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                    )
+                except _DelegationTransportExhausted as exc:
+                    return _with_plants(_infra_failure(str(exc)))
+            return _with_plants(result)
+        finally:
+            # As for a planted report: whatever the outcome, archive the cards
+            # this thread's session filed, since a run with no card wait, or
+            # one cut short, leaves them. Only this session's: sibling units
+            # share the board.
+            self._clean_session_cards(context_id)
 
     def _execute_option_click(self, prompt: str) -> AgentResult:
         """An option click (:mod:`option_click`): plant a triage report on a
