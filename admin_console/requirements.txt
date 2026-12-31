@@ -1,5 +1,5 @@
 streamlit>=1.69.0,<2
-plotly>=7.2.0,<8
+plotly>=7.3.0,<8
 fastapi>=0.168.4,<1
 # fastapi 0.165's built-in telemetry calls the OpenTelemetry logs API's get_logger
 # with arguments that opentelemetry-api 1.46.0 no longer takes, so every app

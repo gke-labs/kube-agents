@@ -46,10 +46,10 @@ brotlicffi==1.2.1.0
 certifi==2026.11.20
 grpcio==1.86.1
 grpcio-status==1.86.1
-httpcore2==2.18.1
-httpx2==2.18.1
-mcp==2.4.0
-mcp-types==2.4.0
+httpcore2==2.18.2
+httpx2==2.18.2
+mcp==2.4.1
+mcp-types==2.4.1
 multidict==7.3.0
 oauthlib==4.0.1
 opentelemetry-api==1.45.3
