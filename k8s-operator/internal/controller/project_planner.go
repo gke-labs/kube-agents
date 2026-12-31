@@ -104,6 +104,7 @@ func withGatewayProjectRecall(agent *agentv1alpha1.PlatformAgent, spec *corev1.P
 				{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},
 				{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},
 				{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},
+				{Key: gitopsStateServedForgePathsKey, Path: gitopsStateServedForgePathsKey},
 			},
 			DefaultMode: ptr.To(int32(0444)),
 			Optional:    ptr.To(true),
@@ -132,7 +133,7 @@ func servedForgesJSON(forges []agentv1alpha1.BrokerForge) string {
 	if forges != nil {
 		served = served[:0]
 		for _, f := range forges {
-			entry := strings.ToLower(strings.TrimSpace(f.Provider)) + ":" + strings.ToLower(strings.TrimSpace(f.Host))
+			entry := servedForgeEntry(f)
 			if !slices.Contains(served, entry) {
 				served = append(served, entry)
 			}
@@ -140,5 +141,48 @@ func servedForgesJSON(forges []agentv1alpha1.BrokerForge) string {
 	}
 	slices.Sort(served)
 	document, _ := json.Marshal(served)
+	return string(document)
+}
+
+// servedForgeEntry is a forge's "<provider>:<host>", lower-cased and trimmed
+// as the registry's loader reads them.
+func servedForgeEntry(f agentv1alpha1.BrokerForge) string {
+	return strings.ToLower(strings.TrimSpace(f.Provider)) + ":" + strings.ToLower(strings.TrimSpace(f.Host))
+}
+
+// declaredServedForgePaths is the served_forge_paths value and whether the
+// key is written: under the rule declaredServedForges writes served_forges
+// by, from the same forge configuration.
+func declaredServedForgePaths(agent *agentv1alpha1.PlatformAgent) (string, bool) {
+	if !gatewayAsksProjectMemory(agent) {
+		return "", false
+	}
+	return servedForgePathsJSON(brokerForges(agent)), true
+}
+
+// servedForgePathsJSON is a JSON object keyed by each servedForgesJSON entry:
+// the forge's allowedPaths as the broker is handed them, in that order, or
+// null when it has none. The broker reads none, or an empty list, as the
+// whole host (`if self.allowed_paths and ...` in each provider's parse), and
+// GitHub's entry never carries any. No configuration (nil) is github.com with
+// null. A second forge at an entry already listed is left out, as
+// servedForgesJSON leaves it out. json.Marshal sorts the keys.
+func servedForgePathsJSON(forges []agentv1alpha1.BrokerForge) string {
+	paths := map[string][]string{agentv1alpha1.GitProviderGitHub + ":" + agentv1alpha1.DefaultGitHubHost: nil}
+	if forges != nil {
+		paths = make(map[string][]string, len(forges))
+		for _, f := range forges {
+			entry := servedForgeEntry(f)
+			if _, listed := paths[entry]; listed {
+				continue
+			}
+			var allowed []string
+			if len(f.AllowedPaths) > 0 {
+				allowed = slices.Clone(f.AllowedPaths)
+			}
+			paths[entry] = allowed
+		}
+	}
+	document, _ := json.Marshal(paths)
 	return string(document)
 }
