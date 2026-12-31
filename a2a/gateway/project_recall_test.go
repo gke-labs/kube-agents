@@ -581,6 +581,36 @@ func TestAProjectListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
 	}
 }
 
+// served_forge_paths: a hostless pr source counts on a non-GitHub entry
+// only inside its forge's allowed paths, as the broker's parse refuses the
+// rest, and an entry left out for its path still shadows, so beside a
+// counted entry with its path at another forge it makes the ref ambiguous.
+func TestAnOutOfPathEntryAdmitsNothingAndStillShadows(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.managedReposFn, r.g.projectReposFn, r.g.repoShadowsFn = nil, nil, nil
+	write := func(name, v string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("served_forges", `["gitea:git.example.com","github:github.com","gitlab:gitlab.example.com"]`)
+	write("served_forge_paths", `{"gitea:git.example.com":["team"],"github:github.com":null,"gitlab:gitlab.example.com":["acme"]}`)
+	infra := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/infra#7"})
+	for name, c := range map[string]struct{ list, want string }{
+		"inside the allowed paths":              {`[{"type":"gitlab","url":"https://gitlab.example.com/acme/infra"}]`, ""},
+		"outside the allowed paths":             {`[{"type":"gitea","url":"https://git.example.com/acme/infra"}]`, projectSourceRepoNotListed},
+		"beside an out-of-path entry elsewhere": {`[{"type":"gitlab","url":"https://gitlab.example.com/acme/infra"},{"type":"gitea","url":"https://git.example.com/acme/infra"}]`, projectSourceRepoAmbiguous},
+	} {
+		write("managed_repos", c.list)
+		if got := projectRecordRefusal(infra, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 // A planner child of a scheduled run gets no project records: a scheduled
 // parent can't pull them through the planner. The planner's own scheduled
 // run still carries them (TestAPlannerScheduledRunCarriesTheVisibleProjectRecords).
