@@ -163,8 +163,19 @@ type guardRig struct {
 // this one did; raw then replaces the record that pass wrote.
 func newGuardRig(t *testing.T, want, raw, live string) *guardRig {
 	t.Helper()
+	return newGuardRigWith(t, want, raw, live, nil, nil)
+}
+
+// newGuardRigWith is newGuardRig, with setup applied to the PlatformAgent
+// before the first reconcile and change applied to it, beside the record,
+// before the reconcile under test; either may be nil.
+func newGuardRigWith(t *testing.T, want, raw, live string, setup, change func(*agentv1alpha1.PlatformAgent)) *guardRig {
+	t.Helper()
 	t.Setenv(a2aNATSExporterImageEnvVar, "mirror.example/prometheus-nats-exporter:0.20.3")
 	agent := a2aTestAgent()
+	if setup != nil {
+		setup(agent)
+	}
 	g := &guardRig{agent: agent}
 	scheme := setupScheme()
 	ssa := fakeServerSideApplyInterceptors()
@@ -230,6 +241,9 @@ func newGuardRig(t *testing.T, want, raw, live string) *guardRig {
 		agent.Annotations[a2aBusVersionAnnotation] = raw
 	} else {
 		delete(agent.Annotations, a2aBusVersionAnnotation)
+	}
+	if change != nil {
+		change(agent)
 	}
 	if err := g.cl.Patch(context.Background(), agent, client.MergeFrom(base)); err != nil {
 		t.Fatal(err)

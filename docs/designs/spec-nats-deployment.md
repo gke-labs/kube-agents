@@ -277,10 +277,10 @@ full version, the oldest at 2.12.8 or later. Otherwise the bus keeps its one ser
 `A2ABusMigrationHeld` condition (`ServerBelowGrowFloor`) names the oldest version and its
 servers, or each server whose version could not be read; the reconcile reads them again every
 15 seconds. The walk ends at the operator's pin, above the floor, before any migration starts,
-so this holds only a pinned image below 2.12.8 or servers older than their record shows. Three
+so an old server holds only a pinned image below 2.12.8 or servers older than their record shows (the first pass after an upgrade from a release that wrote no record); a server down or restarting holds until it answers. Three
 to one, and a run already under way, aren't held. The bus version workflow runs the
-one-to-three restore tests on 2.12.15 and the pin only; on 2.11.17 it runs the refusal against
-real servers instead.
+one-to-three restore tests only on versions at or above the floor; on every version it runs the
+operator's start against real servers, which expects the refusal below the floor.
 
 **Amended 11/12 (#5708): a multi-server bus provisions only once its meta group is formed.**
 The servers start in turn (`OrderedReady`), and a member reports ready before a JetStream meta

@@ -415,3 +415,51 @@ func busServersAtThePin(t *testing.T, cl client.Client, r *PlatformAgentReconcil
 	}
 	busServersAnswerAt(t, cl, r, agent, v.String())
 }
+
+// withBusReplicas sets spec.harness.tuning.busReplicas, keeping the rest of
+// the harness.
+func withBusReplicas(n int) func(*agentv1alpha1.PlatformAgent) {
+	return func(a *agentv1alpha1.PlatformAgent) {
+		if a.Spec.Harness == nil {
+			a.Spec.Harness = &agentv1alpha1.HarnessSpec{}
+		}
+		if a.Spec.Harness.Tuning == nil {
+			a.Spec.Harness.Tuning = &agentv1alpha1.TuningSpec{}
+		}
+		a.Spec.Harness.Tuning.BusReplicas = ptr.To(n)
+	}
+}
+
+// aProvisionedOneServerBus is a PlatformAgent whose bus was provisioned at
+// one server, as a status a past pass wrote.
+func aProvisionedOneServerBus(a *agentv1alpha1.PlatformAgent) {
+	withBusReplicas(1)(a)
+	a.Status.BusReplicas = 1
+	meta.SetStatusCondition(&a.Status.Conditions, metav1.Condition{Type: busProvisionedConditionType, Status: metav1.ConditionTrue, Reason: "Provisioned"})
+}
+
+// Through a whole A2A pass: a one-server bus pinned at 2.11.17 and asked for
+// three carries the hold in the pass's state, for the status writers'
+// A2ABusMigrationHeld, and reads the servers again within a2aBusWalkPoll.
+// The same bus asked for one carries neither.
+func TestTheGrowFloorReachesThePassState(t *testing.T) {
+	t.Setenv(operatorImageEnvVar, "registry.example/operator:v1")
+	held := newGuardRigWith(t, guardImage211, recordJSON(t, "2.11.17"), guardImage211, aProvisionedOneServerBus, withBusReplicas(3))
+	if held.state.busGrowHeld == "" || !strings.Contains(held.state.busGrowHeld, "runs NATS server 2.11.17") {
+		t.Fatalf("pass state busGrowHeld = %q, want the hold naming 2.11.17", held.state.busGrowHeld)
+	}
+	if held.agent.Status.BusMigration != nil {
+		t.Fatalf("a one-to-three run started on 2.11.17: %+v", held.agent.Status.BusMigration)
+	}
+	if rq := held.state.busWalkRequeue; rq <= 0 || rq > a2aBusWalkPoll {
+		t.Fatalf("held pass requeues after %s, want within %s", rq, a2aBusWalkPoll)
+	}
+	if e := held.warned(a2aBusGrowHeldReason); !strings.Contains(e, "2.11.17") {
+		t.Errorf("warning %q, want one naming 2.11.17", e)
+	}
+
+	steady := newGuardRigWith(t, guardImage211, recordJSON(t, "2.11.17"), guardImage211, aProvisionedOneServerBus, nil)
+	if steady.state.busGrowHeld != "" {
+		t.Fatalf("pass state busGrowHeld = %q on a bus asked for the count it runs", steady.state.busGrowHeld)
+	}
+}
