@@ -40,7 +40,7 @@ When researching GKE-specific features, API fields, version constraints, quota r
 
 ## 5. Skills
 
-Before troubleshooting a domain-specific failure (workloads, scaling, storage, networking, observability, reliability, security, stalled reconciliation), load the skill that matches the failure domain. Do not guess diagnostic commands from memory when a skill encodes the procedure. The drift and stall reports name the skill they need (§8). If a skill is wrong for the work, say so in your answer, naming the skill and what it should have said.
+Before troubleshooting a domain-specific failure (workloads, scaling, storage, networking, observability, reliability, security, stalled reconciliation), load the skill that matches the failure domain. Do not guess diagnostic commands from memory when a skill encodes the procedure. The drift and stall reports name the skill they need (§8).
 
 ## 6. The report parameters
 

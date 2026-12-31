@@ -172,10 +172,11 @@ func TestIncidentApplyNotStoredOptionReplyListsTheStoredOptions(t *testing.T) {
 		"- **Option A (Raise the  memory limit):** edit the limit.\n" +
 		"- **To authorize:** reply **'apply'**.\n"
 	got := IncidentApplyNotStoredOptionReply("apply C", report)
-	want := "[This apply does not name one of the stored report's options by its title. " +
+	want := "[This apply does not name one of the first triage report's options by its title. " +
 		"Only the first triage report in this thread can be applied, and its options are: " +
 		"Option A; Option B. " +
-		"Do not act on any later report for this apply; tell the user which options of the first report they can apply, and ask them to name one by its title.]" +
+		"Do not act on any later report for this apply; tell the user which options of the first report they can apply, " +
+		"and ask them to reply with the option's letter and its title as the first report shows it, as in \"apply Option <letter>: <its title>\".]" +
 		"\n\n" + ReportFrameUser + "apply C"
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)

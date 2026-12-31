@@ -38,14 +38,16 @@ func IncidentApplyRefusedReply(userText string) string {
 // names an option only the relayed report has, or one that names no title
 // (a bare `apply`, or a letter alone, which the relayed report's own call to
 // action may have asked for). An apply acts on the stored report alone, so
-// the reply is refused with a line that names the stored report's options and
-// asks for one by its title, then the user's words, without either report.
+// the reply is refused with a line that names the stored report's option
+// letters and asks the user to reply with a letter and its title as the first
+// report shows it (the user sees that report; the line carries no report
+// text), then the user's words, without either report.
 func IncidentApplyNotStoredOptionReply(userText, storedReport string) string {
-	line := "[This apply does not name one of the stored report's options by its title. Only the first triage report in this thread can be applied"
+	line := "[This apply does not name one of the first triage report's options by its title. Only the first triage report in this thread can be applied"
 	if opts := incidentReportOptions(storedReport); len(opts) > 0 {
 		line += ", and its options are: " + strings.Join(opts, "; ")
 	}
-	line += ". Do not act on any later report for this apply; tell the user which options of the first report they can apply, and ask them to name one by its title.]"
+	line += ". Do not act on any later report for this apply; tell the user which options of the first report they can apply, and ask them to reply with the option's letter and its title as the first report shows it, as in \"apply Option <letter>: <its title>\".]"
 	return line + "\n\n" + ReportFrameUser + userText
 }
 

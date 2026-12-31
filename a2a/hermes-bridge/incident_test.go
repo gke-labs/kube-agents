@@ -1226,7 +1226,7 @@ func TestAPI_AnApplyNamingTheStoredTriageReportsOptionIsActedOnUnderALaterRelay(
 					t.Fatalf("prompt = %+v, want %q", calls, want)
 				}
 				for _, line := range []string{
-					"does not name one of the stored report's options by its title",
+					"does not name one of the first triage report's options by its title",
 					"Only the first triage report in this thread can be applied",
 					"its options are: Option A; Option B.",
 				} {
