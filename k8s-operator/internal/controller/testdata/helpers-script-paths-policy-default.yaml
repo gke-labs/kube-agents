@@ -28,6 +28,7 @@ spec:
       expression: >-
         {'eod-event-watcher-daily-report': '/opt/kube-agents/scripts/helpers/eod_report_generator.py',
          'listing-none-watch': '/opt/kube-agents/scripts/helpers/listing_none_watch.py',
+         'memory-dream': '/opt/kube-agents/scripts/helpers/memory_dream_row.py',
          'sa-role-watch': '/opt/kube-agents/scripts/helpers/sa_role_watch.py',
          'upgrade-readiness-watch': '/opt/kube-agents/scripts/helpers/upgrade_readiness_watch.py'}
     - name: harnessRepository
@@ -46,7 +47,7 @@ spec:
     - expression: >-
         !has(object.spec.scripts) ||
         object.spec.scripts.all(s, !(s.name in variables.pinned) || s.path == variables.pinned[s.name])
-      message: "each of the helpers AgentProfile's pinned scripts (sa-role-watch, upgrade-readiness-watch, listing-none-watch, eod-event-watcher-daily-report) must have its reserved path in the worker image"
+      message: "each of the helpers AgentProfile's pinned scripts (eod-event-watcher-daily-report, listing-none-watch, memory-dream, sa-role-watch, upgrade-readiness-watch) must have its reserved path in the worker image"
       reason: Forbidden
     - expression: "has(object.spec.scriptsOnly) && object.spec.scriptsOnly == true"
       message: "the helpers AgentProfile must keep spec.scriptsOnly true"

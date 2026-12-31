@@ -1799,7 +1799,7 @@ Another, `kube-agents-helpers-script-paths`, is written in the chart itself
 (`templates/helpers-script-paths-admission-policy.yaml`), since what it pins
 comes from the chart's values; it has no copy under `k8s-operator/config`. On a
 create or update of an `AgentProfile` named `helpers`, it refuses a
-`spec.scripts` entry named `sa-role-watch`, `upgrade-readiness-watch`,
+`spec.scripts` entry named `sa-role-watch`, `memory-dream`, `upgrade-readiness-watch`,
 `listing-none-watch` or `eod-event-watcher-daily-report` whose path isn't the
 one reserved for that script in the worker image, a `spec.scriptsOnly` that isn't `true`, any
 `spec.tools` entry (a tools image's `bin/` would add commands to the script's `PATH`), and a
@@ -1934,7 +1934,7 @@ second release's operator, which then uses no entry of
 sa-role-watch, upgrade-readiness watch, listing-none watch or weekday recap
 routes, and its operator's `KUBE_AGENTS_PROFILE_PINS` marks the helpers
 profile's `admissionPolicy` false, so it renders none of `sa-role-watch-canary`,
-`listing-none-watch-canary` and `eod-event-watcher-daily-report-canary`.
+`listing-none-watch-canary`, `memory-dream-canary` and `eod-event-watcher-daily-report-canary`.
 
 ### Quota preflight
 
@@ -2231,7 +2231,9 @@ the `feedback-prompt-canary` built-in at 13:00 UTC daily, a shadow run of the
 feedback request that records its decision in the report store and posts
 nothing. The second is `memory-dream`, run hourly by the `memory-dream-canary`
 built-in, a shadow run of the decision-memory dream pass that records which
-managed repository a live run would dream for, and runs no curator command.
+managed repository a live run would dream for, and runs no curator command. Its
+entry opts in to the bus (`bus: true`) for the live run's curator calls, and it
+is at its pinned path too.
 `sa-role-watch` is at the path the worker image puts that script (the
 `kube-agents-helpers-script-paths` admission policy pins it), run by the
 `sa-role-watch-canary` built-in at 25 minutes past each hour, a shadow run that
@@ -2244,11 +2246,11 @@ nothing; it renders only where the incident count reads the proposal listing
 namespace, and only while the live profile passes the policy's pins, checked on
 every pass against the pins the chart passes it in `KUBE_AGENTS_PROFILE_PINS`
 (one JSON document keyed by profile name, rendered from the same values as the
-policy; `operator.extraEnv` may not set it). Otherwise it removes it, and where the
+policy; `operator.extraEnv` may not set it). Otherwise it removes them, and where the
 profile is installed says why on the PlatformAgent's `BuiltinSchedules`
 condition. Where the policy doesn't ship, the helpers entry's `admissionPolicy`
-is false: the row isn't rendered, and the condition says `no-admission-policy`.
-Under an older chart, which sets no document, the operator renders no row, sets
+is false: the rows aren't rendered, and the condition says `no-admission-policy`.
+Under an older chart, which sets no document, the operator renders none of them, sets
 no condition, and logs that once.
 `eod-event-watcher-daily-report`, the weekday recap, which reads the event
 ledger through the broker, is at the path the worker image puts that script

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
 	"os"
 	"regexp"
 	"slices"
@@ -219,21 +220,68 @@ func TestMemoryDreamStaysACanaryUnderAnOlderAgentImage(t *testing.T) {
 	}
 }
 
-// entrypointRetires is whether the agent entrypoint's --cron-retire lists job.
+// entrypointRetires is whether the agent entrypoint retires job on the platform profile's
+// volume: the job id in the quoted --cron-retire argument of the command that names
+// --name platform. Comment lines and the default profile's command don't count.
 func entrypointRetires(t *testing.T, job string) bool {
 	t.Helper()
 	raw, err := os.ReadFile("../../../deploy/shared/docker-entrypoint.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if i := strings.Index(line, "--cron-retire"); i >= 0 {
-			if slices.Contains(strings.Fields(strings.Trim(line[i+len("--cron-retire"):], ` "\`)), job) {
+	return platformCronRetires(string(raw), job)
+}
+
+// platformCronRetireArg is a --cron-retire flag's quoted argument.
+var platformCronRetireArg = regexp.MustCompile(`--cron-retire\s+"([^"]*)"`)
+
+// platformCronRetires reads script as shell: each command is its lines joined while one ends
+// in a backslash, comment lines left out.
+func platformCronRetires(script, job string) bool {
+	var cmd strings.Builder
+	flush := func() bool {
+		c := cmd.String()
+		cmd.Reset()
+		if !strings.Contains(c, "--name platform ") {
+			return false
+		}
+		for _, m := range platformCronRetireArg.FindAllStringSubmatch(c, -1) {
+			if slices.Contains(strings.Fields(m[1]), job) {
 				return true
 			}
 		}
+		return false
 	}
-	return false
+	for _, line := range strings.Split(script, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		trimmed := strings.TrimRight(line, " \t")
+		cmd.WriteString(strings.TrimSuffix(trimmed, "\\") + " ")
+		if !strings.HasSuffix(trimmed, "\\") && flush() {
+			return true
+		}
+	}
+	return flush()
+}
+
+// TestThePlatformRetireReaderCountsOnlyThePlatformCommand: the reader takes the job from the
+// platform profile's command only, not the default profile's and not a comment.
+func TestThePlatformRetireReaderCountsOnlyThePlatformCommand(t *testing.T) {
+	const job = "some-job"
+	for name, tc := range map[string]struct {
+		script string
+		want   bool
+	}{
+		"platform command": {"scaffold \\\n  --name platform \\\n  --cron-retire \"a some-job b\" \\\n  --x\n", true},
+		"default command":  {"scaffold \\\n  --home \"$T\" \\\n  --cron-retire \"a some-job\"\nscaffold \\\n  --name platform \\\n  --cron-retire \"a\"\n", false},
+		"a comment":        {"# --name platform --cron-retire \"some-job\"\nscaffold \\\n  --name platform \\\n  --cron-retire \"a\"\n", false},
+		"another job":      {"scaffold \\\n  --name platform \\\n  --cron-retire \"some-job-2\"\n", false},
+	} {
+		if got := platformCronRetires(tc.script, job); got != tc.want {
+			t.Errorf("%s: platformCronRetires = %v, want %v", name, got, tc.want)
+		}
+	}
 }
 
 // TestTheWatcherLeavesTheVolumeWhenItLeavesTheRoster: an upgraded agent volume
@@ -253,5 +301,57 @@ func TestTheWatcherLeavesTheVolumeWhenItLeavesTheRoster(t *testing.T) {
 	}
 	if !entrypointRetires(t, repoWatcherJob) {
 		t.Fatalf("the roster no longer ships %s but the entrypoint's --cron-retire doesn't retire it: an upgraded volume would keep running it beside the live rows", repoWatcherJob)
+	}
+}
+
+// chartPinnedHelpersScripts is the script names the chart pins on the helpers profile
+// (kube-agents.helpersScriptPaths in charts/kube-agents/templates/_helpers.tpl).
+func chartPinnedHelpersScripts(t *testing.T) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile("../../../charts/kube-agents/templates/_helpers.tpl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?s)define "kube-agents\.helpersScriptPaths" -\}\}\s*(\{[^\n]*\})`).FindSubmatch(raw)
+	if m == nil {
+		t.Fatal("kube-agents.helpersScriptPaths not found in _helpers.tpl")
+	}
+	var paths map[string]string
+	if err := json.Unmarshal(m[1], &paths); err != nil {
+		t.Fatalf("kube-agents.helpersScriptPaths: %v", err)
+	}
+	return paths
+}
+
+// TestEveryHelpersRowOnAPinnedScriptIsGated: a row that runs a script the chart pins on the
+// helpers profile carries that script's broker grants on its trigger stream, so it sets
+// PinGate (and, through TestEveryGatedRowIsOnTheRetiredList, is withdrawn when it may not
+// render). Held for the rows this release renders and for those of the release that retires
+// the watcher, where memory-dream renders live.
+func TestEveryHelpersRowOnAPinnedScriptIsGated(t *testing.T) {
+	pinned := chartPinnedHelpersScripts(t)
+	if _, ok := pinned[memoryDreamScript]; !ok {
+		t.Fatalf("the chart doesn't pin %s", memoryDreamScript)
+	}
+	check := func(label string, rows []builtinSchedule) {
+		for _, row := range rows {
+			if row.Spec.ProfileRef.Name != helpersProfileName {
+				continue
+			}
+			if _, ok := pinned[row.Spec.Script]; ok && !row.PinGate {
+				t.Errorf("%s: %s runs the pinned script %s without PinGate", label, row.Name, row.Spec.Script)
+			}
+		}
+	}
+	r := &PlatformAgentReconciler{}
+	check("this release", r.builtinScheduleRows(saRoleWatchTestAgent()))
+	withoutTheWatcher(t)
+	live := memoryDreamRow(memoryDreamAgentOn(t, "ghcr.io/gke-labs/kube-agents/platform-agent", "0.70.0"))
+	if live.Name != memoryDreamName {
+		t.Fatalf("row = %q, want the live row once the watcher is retired", live.Name)
+	}
+	check("watcher retired", []builtinSchedule{live})
+	if !slices.Contains(pinGateRetiredRows, memoryDreamName) {
+		t.Errorf("%s isn't on pinGateRetiredRows", memoryDreamName)
 	}
 }
