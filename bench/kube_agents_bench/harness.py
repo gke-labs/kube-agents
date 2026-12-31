@@ -5763,10 +5763,13 @@ class KubeAgentsHarness(AgentHarness):
         each report, in order, into a fresh inject thread as a durable plant
         with the case's source, then send the reply as the thread's opening
         turn with no ``replyTo``, follow it, and wait for the cards of its
-        session. The plants' entries go ahead of the turn's.
+        session. The plants' entries go ahead of the turn's, on a run that
+        ends early too, and the session's cards are cleaned up after the run
+        whatever its outcome (:meth:`_clean_session_cards`).
 
         Infrastructure: another transport, or a plant the door refused or did
         not store with its source; no later plant or turn is sent after one.
+        A thread key longer than the door takes is the case's own error.
         """
         try:
             plant = thread_plant.parse(prompt)
@@ -5781,43 +5784,63 @@ class KubeAgentsHarness(AgentHarness):
                 f"{directive}: it runs on {TRANSPORT_INJECT!r}, not AGENT_TRANSPORT={_agent_transport()!r}"
             )
         run_id, case_id, repetition = _inject_identity()
+        try:
+            # A key the door would refuse is the case's own authoring error.
+            conversation = thread_plant.conversation_key(run_id, case_id, repetition)
+        except ValueError as exc:
+            return AgentResult.errored(str(exc))
         _write_eval_run(_eval_run_record(run_id, case_id, repetition))
-        conversation = thread_plant.conversation_key(run_id, case_id, repetition)
         transport = _InjectPlantTransport(self, run_id, case_id, repetition)
         planted: list[dict[str, Any]] = []
-        for index, report in enumerate(plant.reports):
-            try:
-                root = transport.plant_report(conversation, report, durable=True, source=plant.source)
-            except planted_report.PlantUnavailable as exc:
-                return _infra_failure(
-                    f"{directive}: plant {index + 1} of {len(plant.reports)} on {conversation} failed: {exc}"
-                )
-            planted.append(thread_plant.planted_entry(TRANSPORT_INJECT, conversation, root, index, plant.source))
-        result = self._execute_inject(
-            plant.reply,
-            follow_up=_InjectFollowUp(
-                conversation=conversation,
-                run_id=run_id,
-                case_id=case_id,
-                repetition=repetition,
-                suffix="",
-                opening=True,
-            ),
-        )
-        if not result.metadata.get("task_id"):
-            # No task started: infrastructure, or the run's own error.
+
+        def _with_plants(result: AgentResult) -> AgentResult:
+            # Each plant the door stored keeps its entry, on a run that ends
+            # early too, ahead of the turn's own entries.
+            result.trajectory[:0] = planted
             return result
-        context_id = str(result.metadata.get("context_id") or "")
-        session_id = board.api_session_id(context_id) if context_id else ""
-        if session_id and delegation_timeout > _NO_DELEGATION_WAIT:
-            try:
-                self._await_delegated_cards(
-                    result, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
-                )
-            except _DelegationTransportExhausted as exc:
-                return _infra_failure(str(exc))
-        result.trajectory[:0] = planted
-        return result
+
+        context_id = ""
+        try:
+            for index, report in enumerate(plant.reports):
+                try:
+                    root = transport.plant_report(conversation, report, durable=True, source=plant.source)
+                except planted_report.PlantUnavailable as exc:
+                    return _with_plants(
+                        _infra_failure(
+                            f"{directive}: plant {index + 1} of {len(plant.reports)} on {conversation} failed: {exc}"
+                        )
+                    )
+                planted.append(thread_plant.planted_entry(TRANSPORT_INJECT, conversation, root, index, plant.source))
+            result = self._execute_inject(
+                plant.reply,
+                follow_up=_InjectFollowUp(
+                    conversation=conversation,
+                    run_id=run_id,
+                    case_id=case_id,
+                    repetition=repetition,
+                    suffix="",
+                    opening=True,
+                ),
+            )
+            context_id = str(result.metadata.get("context_id") or "")
+            if not result.metadata.get("task_id"):
+                # No task started: infrastructure, or the run's own error.
+                return _with_plants(result)
+            session_id = board.api_session_id(context_id) if context_id else ""
+            if session_id and delegation_timeout > _NO_DELEGATION_WAIT:
+                try:
+                    self._await_delegated_cards(
+                        result, session_id, delegation_timeout=delegation_timeout, poll_interval=poll_interval
+                    )
+                except _DelegationTransportExhausted as exc:
+                    return _with_plants(_infra_failure(str(exc)))
+            return _with_plants(result)
+        finally:
+            # As for a planted report: whatever the outcome, archive the cards
+            # this thread's session filed, since a run with no card wait, or
+            # one cut short, leaves them. Only this session's: sibling units
+            # share the board.
+            self._clean_session_cards(context_id)
 
     def _execute_option_click(self, prompt: str) -> AgentResult:
         """An option click (:mod:`option_click`): plant a triage report on a

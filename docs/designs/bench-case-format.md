@@ -170,8 +170,9 @@ Each plant writes the thread's one stored row in turn under the gateway's store 
 carries, and which one an apply is judged against, is the gateway's to decide. A case can plant a report that offers
 no fix and then one with options to grade that rule. `source:` must be one the door stores a durable plant under (`lib.IncidentApplySources`); a
 missing or unknown source is refused when the case is read. The case's objectives grade the answer. The harness
-writes `harness_report_planted` for each plant, and a plant the door refuses or doesn't store is infrastructure.
-Inject transport only.
+writes `harness_report_planted` for each plant, kept on a run that ends early, and a plant the door refuses or
+doesn't store is infrastructure. The thread key must fit the door's 128-rune key limit (`thread/` takes 7 of it), so a
+case id too long for it is refused before anything is sent. Inject transport only.
 
 A first line of `[bench:reply-under-planted-report]`, with `report:`, `reply:`, `fact1:` and `fact2:`
 lines under it, plants the report into a fresh conversation through the inject door's eval-only route, the

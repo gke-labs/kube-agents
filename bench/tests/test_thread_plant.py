@@ -148,13 +148,20 @@ class _Door:
         # is a door that stored the plant with its source.
         self.plant_answers: dict[int, dict[str, Any]] = {}
         self.refuse_plant_at: int | None = None
+        # The plant a gateway standby answers once with a 503 naming a wait.
+        self.standby_at: int | None = None
         self.result = _answered()
+        # The contextIds whose session cards the run cleaned up.
+        self.cleaned: list[str] = []
 
     def request(self, url: str, timeout: float, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         assert url.endswith(inject.PLANT_REPORT_SUFFIX) and payload is not None
         index = len(self.plants)
         conversation = urllib.parse.unquote(url.split(inject.CONVERSATIONS_PATH, 1)[1][: -len(inject.PLANT_REPORT_SUFFIX)])
         self.plants.append((conversation, dict(payload)))
+        if index == self.standby_at:
+            self.standby_at = None
+            raise inject.InjectUnavailable("HTTP 503: this gateway replica is the standby", answered=True, retry_after=1.0)
         if index == self.refuse_plant_at:
             raise inject.InjectUnavailable("HTTP 404: the plant route is not armed", answered=True)
         answer = {"conversation": conversation, "root": f"planted-{index}", "messageId": f"inj-{index}"}
@@ -178,6 +185,8 @@ def door(monkeypatch: pytest.MonkeyPatch) -> _Door:
     monkeypatch.setattr(harness, "_mint_run_id", lambda: RUN_ID)
     monkeypatch.setattr(harness, "_write_eval_run", lambda record: None)
     monkeypatch.setattr(inject, "_request", stub.request)
+    monkeypatch.setattr(harness, "_wait_retry_after", lambda exc: None)
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_clean_session_cards", lambda self, cid: stub.cleaned.append(cid))
     monkeypatch.setattr(
         harness.KubeAgentsHarness, "_execute_inject", lambda self, prompt, **kw: stub.execute_inject(prompt, **kw)
     )
@@ -241,11 +250,133 @@ def test_a_door_that_did_not_store_the_second_plant_is_infrastructure_and_sends_
     assert len(door.plants) == 2 and door.turns == []
 
 
-def test_a_turn_that_started_no_task_is_returned_as_it_stands(door):
+def _planted(result: AgentResult) -> list[tuple[int, str]]:
+    planted = [e for e in result.trajectory if e.get("name") == planted_report.PLANTED_ENTRY]
+    assert result.trajectory[: len(planted)] == planted
+    return [(e["args"]["index"], e["args"]["root"]) for e in planted]
+
+
+def test_a_turn_that_started_no_task_is_returned_with_the_plants_entries(door):
+    """The door stored both plants, so their entries stay on the record even
+    though the turn started no task."""
     door.result = harness._infra_failure("the door was unreachable")
     got = _run()
-    _infra(got)
-    assert not [e for e in got.trajectory if e.get("name") == planted_report.PLANTED_ENTRY]
+    assert "the door was unreachable" in _infra(got)
+    assert _planted(got) == [(0, "planted-0"), (1, "planted-1")]
+
+
+def test_a_failed_later_plant_keeps_the_entry_of_the_plant_the_door_stored(door):
+    door.refuse_plant_at = 1
+    got = _run()
+    assert "plant 2 of 2" in _infra(got)
+    assert _planted(got) == [(0, "planted-0")]
+
+
+def test_a_door_that_stored_the_plant_under_another_source_is_infrastructure(door):
+    door.plant_answers[0] = {"durable": True, "source": "a2a-alert"}
+    got = _run()
+    assert "plant 1 of 2" in _infra(got)
+    assert len(door.plants) == 1 and door.turns == []
+
+
+def test_a_plant_answer_with_no_root_is_infrastructure(door, monkeypatch):
+    answer = door.request
+
+    def _no_root(*a: Any, **k: Any) -> dict[str, Any]:
+        got = answer(*a, **k)
+        got.pop("root")
+        return got
+
+    monkeypatch.setattr(inject, "_request", _no_root)
+    got = _run()
+    assert "without a root" in _infra(got)
+    assert len(door.plants) == 1 and door.turns == []
+
+
+def test_a_second_plant_a_standby_refused_is_sent_again(door):
+    door.standby_at = 1
+    got = _run()
+    assert not got.errors, got.errors
+    assert [payload["text"] for _, payload in door.plants] == [NO_FIX, OPTIONS, OPTIONS]
+    assert _planted(got) == [(0, "planted-0"), (1, "planted-2")]
+    assert len(door.turns) == 1
+
+
+def test_the_turn_waits_for_the_cards_of_its_session(door, monkeypatch):
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+    door.result = _answered(context_id="ctx-thread")
+    waited: list[str] = []
+    monkeypatch.setattr(
+        harness.KubeAgentsHarness,
+        "_await_delegated_cards",
+        lambda self, result, session_id, **kw: waited.append(session_id) or True,
+    )
+    got = _run()
+    assert not got.errors, got.errors
+    assert waited == [harness.board.api_session_id("ctx-thread")]
+
+
+def test_a_board_lost_during_the_card_wait_is_infrastructure_and_keeps_the_plants(door, monkeypatch):
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "30")
+    door.result = _answered(context_id="ctx-thread")
+
+    def _lost(self, result, session_id, **kw):
+        raise harness._DelegationTransportExhausted("the kanban board could not be read 3 times running")
+
+    monkeypatch.setattr(harness.KubeAgentsHarness, "_await_delegated_cards", _lost)
+    got = _run()
+    assert "the kanban board could not be read" in _infra(got)
+    assert _planted(got) == [(0, "planted-0"), (1, "planted-1")]
+    assert door.cleaned == ["ctx-thread"]
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        pytest.param(lambda d: None, id="answered"),
+        pytest.param(lambda d: setattr(d, "result", _answered(context_id="ctx-thread", task_id="")), id="no-task"),
+    ],
+)
+def test_the_run_cleans_the_sessions_cards_whatever_its_outcome(door, setup):
+    """With no card wait (AGENT_DELEGATION_TIMEOUT=0) nothing else archives
+    the cards the session filed, as for a planted report."""
+    door.result = _answered(context_id="ctx-thread")
+    setup(door)
+    _run()
+    assert door.cleaned == ["ctx-thread"]
+
+
+def test_a_failed_plant_still_runs_the_cleanup(door):
+    door.refuse_plant_at = 0
+    _run()
+    assert door.cleaned == [""]
+
+
+def test_a_case_whose_thread_key_is_over_the_doors_limit_is_refused_before_anything_is_sent(door, monkeypatch):
+    fixed = len(thread_plant.conversation_key(RUN_ID, "", REPETITION))
+    monkeypatch.setenv("EVAL_CASE_ID", "c" * (thread_plant.MAX_KEY_RUNES - fixed + 1))
+    got = _run()
+    assert got.errors and not got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "over the inject door's 128" in got.errors[0]
+    assert door.plants == [] and door.turns == []
+
+
+def test_a_key_at_the_doors_limit_is_taken():
+    fixed = len(thread_plant.conversation_key(RUN_ID, "", REPETITION))
+    case = "c" * (thread_plant.MAX_KEY_RUNES - fixed)
+    assert len(thread_plant.conversation_key(RUN_ID, case, REPETITION)) == thread_plant.MAX_KEY_RUNES
+    with pytest.raises(ValueError, match="shorten the case id"):
+        thread_plant.conversation_key(RUN_ID, case + "c", REPETITION)
+
+
+def test_the_key_limit_is_the_doors():
+    """The door counts runes of the whole key, ``inject:`` included
+    (``injectMaxKeyRunes`` in ``a2a/gateway/inject.go``)."""
+    source = (Path(__file__).resolve().parents[2] / "a2a" / "gateway" / "inject.go").read_text(encoding="utf-8")
+    limit = re.search(r"^\s*injectMaxKeyRunes\s*=\s*(\d+)$", source, re.MULTILINE)
+    assert limit is not None and int(limit.group(1)) == thread_plant.MAX_KEY_RUNES
+    assert re.search(r"len\(\[\]rune\(key\)\) > injectMaxKeyRunes", source)
+    assert inject.INJECT_THREAD_KEY_PREFIX.startswith("inject:")
 
 
 def test_another_transport_is_infrastructure_and_sends_nothing(door, monkeypatch):

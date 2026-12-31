@@ -50,7 +50,9 @@ as ``\\n``):
 
 The run writes :data:`planted_report.PLANTED_ENTRY` once for each plant, in
 order, with its ``index``, root, ``durable: true`` and the case's source as
-``report_source``. A door that
+``report_source``, on a run that ends early too: each plant the door stored
+keeps its entry. A case whose thread key would be longer than the door takes
+(:data:`MAX_KEY_RUNES`) is refused before anything is sent. A door that
 refuses a plant, or answers a durable plant without saying it stored it with
 its source (a gateway from before the option), is infrastructure, and no
 later plant or turn is sent. The directive runs on the inject transport only.
@@ -65,6 +67,7 @@ from kube_agents_bench import inject_transport, planted_report, pushed_report
 
 __all__ = [
     "DIRECTIVE",
+    "MAX_KEY_RUNES",
     "SOURCES",
     "ThreadPlant",
     "conversation_key",
@@ -85,6 +88,11 @@ _REPEATED_FIELD = "report"
 #: (``lib.IncidentApplySources`` in ``a2a/lib/incidentoffers.go``). A test
 #: holds each to the Go source.
 SOURCES = ("kanban-triage",)
+#: The longest conversation key the inject door takes, in runes, counted with
+#: its ``inject:`` prefix (``injectMaxKeyRunes`` in ``a2a/gateway/inject.go``).
+#: The thread form's ``thread/`` takes 7 of them. A test holds it to the Go
+#: source.
+MAX_KEY_RUNES = 128
 
 
 @dataclass(frozen=True)
@@ -150,8 +158,20 @@ def parse(prompt: str) -> ThreadPlant | None:
 def conversation_key(run_id: str, case_id: str, repetition: str) -> str:
     """The inject thread of one case's repetition in one run: the door's thread
     form (``inject_transport.INJECT_THREAD_KEY_PREFIX``) around the run's
-    usual conversation key."""
-    return inject_transport.INJECT_THREAD_KEY_PREFIX + inject_transport.conversation_key(run_id, case_id, repetition)
+    usual conversation key.
+
+    Raises:
+        ValueError: The key is longer than :data:`MAX_KEY_RUNES`, which the
+            door would refuse: the case id (or repetition) is too long for
+            this directive.
+    """
+    key = inject_transport.INJECT_THREAD_KEY_PREFIX + inject_transport.conversation_key(run_id, case_id, repetition)
+    if len(key) > MAX_KEY_RUNES:
+        raise ValueError(
+            f"{DIRECTIVE}: the thread's conversation key {key!r} is {len(key)} runes, over the inject door's "
+            f"{MAX_KEY_RUNES}; shorten the case id {case_id!r} by at least {len(key) - MAX_KEY_RUNES}"
+        )
+    return key
 
 
 def planted_entry(transport: str, conversation: str, root: str, index: int, source: str) -> dict[str, Any]:
