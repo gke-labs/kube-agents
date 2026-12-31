@@ -376,7 +376,7 @@ type homePost struct {
 // the UTC day (postScheduledReport, schedule_threads.go). incidentSource is
 // the incident source of the run that posted the report, which the post is
 // kept with for the reply under it (lib.PushedReport.IncidentSource): "" for
-// each post that is not an alert route's run.
+// a post kept under no incident source.
 type homeReporter interface {
 	homeChannel() string
 	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage, incidentSource string) (homePost, error)

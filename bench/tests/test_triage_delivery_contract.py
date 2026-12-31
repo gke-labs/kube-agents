@@ -180,7 +180,8 @@ TEMPLATES = sorted({template for _, template in CONTRACTS})
 #: The persona that writes the same reports on the A2A gateway's triage path,
 #: and the report kind each template's cases grade there. The persona's format
 #: for a kind is the text between its two markers, read with the rules every
-#: kind shares (the persona's section 8 up to the first marker).
+#: kind shares (the persona's section 8 up to the first marker, which also holds
+#: its note on who acts on the report).
 PERSONA_INSTRUCTIONS = REPO_ROOT / "agents" / "triage" / "persona" / "instructions.md"
 PERSONA_SHARED_START = "## 8. The report"
 PERSONA_FORMAT_OPEN = "<!-- triage-format: {kind} -->"
@@ -554,9 +555,23 @@ def _persona_format(kind: str) -> str:
     for marker in (PERSONA_SHARED_START, open_marker, close_marker):
         assert text.count(marker) == 1, f"{marker!r} appears {text.count(marker)} times in {PERSONA_INSTRUCTIONS}"
     shared = text[text.index(PERSONA_SHARED_START) : text.index("<!-- triage-format: ")]
+    return shared + _persona_section(kind)
+
+
+def _persona_section(kind: str) -> str:
+    """The persona's own section for report ``kind``, without the shared rules.
+
+    The shared rules name every anchor already, so a kind's section is checked
+    on its own: one that dropped an anchor still fails.
+    """
+    text = PERSONA_INSTRUCTIONS.read_text()
+    open_marker = PERSONA_FORMAT_OPEN.format(kind=kind)
+    close_marker = PERSONA_FORMAT_CLOSE.format(kind=kind)
+    for marker in (open_marker, close_marker):
+        assert text.count(marker) == 1, f"{marker!r} appears {text.count(marker)} times in {PERSONA_INSTRUCTIONS}"
     section = text[text.index(open_marker) : text.index(close_marker)]
     assert WHAT_TO_DO_HEADING in section, f"the persona's {kind} format writes no {WHAT_TO_DO_HEADING!r}"
-    return shared + section
+    return section
 
 
 def _corpus(kind: str | None = None) -> list[dict]:
@@ -568,10 +583,14 @@ def _corpus(kind: str | None = None) -> list[dict]:
 @pytest.mark.parametrize("kind", sorted(set(REPORT_KIND.values())))
 def test_the_persona_writes_the_anchors_both_gates_read(kind):
     """Each persona format carries the heading, both fix shapes' labels, the call
-    to action and the no-action bullet, as each template does."""
-    text = _persona_format(kind)
-    for anchor in (WHAT_TO_DO_HEADING, "Option A", SINGLE_OPTION_ANCHOR, "To authorize:", NO_ACTION_ANCHOR):
+    to action and the no-action bullet, as each template does. Each section is
+    read on its own, since the shared rules name every anchor. The one-fix
+    label is the shared rules' alone: every kind writes one fix the same way."""
+    text = _persona_section(kind)
+    for anchor in (WHAT_TO_DO_HEADING, "Option A", "To authorize:", NO_ACTION_ANCHOR):
         assert anchor in text, f"the persona's {kind} format no longer writes {anchor!r}"
+    shared = _persona_format(kind)[: -len(text)]
+    assert SINGLE_OPTION_ANCHOR in shared, f"the persona's shared rules no longer write {SINGLE_OPTION_ANCHOR!r}"
 
 
 def test_every_phrase_the_case_requires_is_in_the_persona_format(contract):

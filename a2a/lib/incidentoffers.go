@@ -2,6 +2,7 @@ package lib
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -11,7 +12,7 @@ import (
 // session_kv_server.INCIDENT_APPLY_SOURCES and
 // incident_context.APPLY_SOURCES; TestIncidentApplySourcesMatchThePythonCopies
 // holds the three in step.
-var incidentApplySources = []string{IncidentSourceKanbanTriage}
+var incidentApplySources = []string{IncidentSourceKanbanTriage, IncidentSourceTriage}
 
 // IncidentApplySources are the incident sources an `apply` acts on.
 func IncidentApplySources() []string {
@@ -28,6 +29,44 @@ const IncidentReportNothingToApply = "[There is nothing to apply in this thread:
 // user's words, without the report (incident_context._nothing_to_apply_text).
 func IncidentApplyRefusedReply(userText string) string {
 	return IncidentReportNothingToApply + "\n\n" + ReportFrameUser + userText
+}
+
+// IncidentApplyNotStoredOptionReply is the prompt of an `apply` under a
+// relayed a2a-triage report that doesn't name one of the stored report's
+// options by its title, when that stored report, the thread's first triage
+// report, offers a fix and the relayed one is another report: an apply that
+// names an option only the relayed report has, or one that names no title
+// (a bare `apply`, or a letter alone, which the relayed report's own call to
+// action may have asked for). An apply acts on the stored report alone, so
+// the reply is refused with a line that names the stored report's option
+// letters and asks the user to reply with a letter and its title as the first
+// report shows it (the user sees that report; the line carries no report
+// text), then the user's words, without either report.
+func IncidentApplyNotStoredOptionReply(userText, storedReport string) string {
+	line := "[This apply does not name one of the first triage report's options by its title. Only the first triage report in this thread can be applied"
+	if opts := incidentReportOptions(storedReport); len(opts) > 0 {
+		line += ", and its options are: " + strings.Join(opts, "; ")
+	}
+	line += ". Do not act on any later report for this apply; tell the user which options of the first report they can apply, and ask them to reply with the option's letter and its title as the first report shows it, as in \"apply Option <letter>: <its title>\".]"
+	return line + "\n\n" + ReportFrameUser + userText
+}
+
+// incidentReportOptions is report's option letters as triageTitles reads
+// them, "Option A" in letter order: none when it has no single "What to do"
+// section. It names letters alone: the line it goes into is the gateway's
+// own, outside the report frame, so no report text is copied there.
+func incidentReportOptions(report string) []string {
+	options, _ := triageTitles(report)
+	letters := make([]string, 0, len(options))
+	for l := range options {
+		letters = append(letters, l)
+	}
+	sort.Strings(letters)
+	out := make([]string, 0, len(letters))
+	for _, l := range letters {
+		out = append(out, "Option "+l)
+	}
+	return out
 }
 
 // IncidentOffersFix reports whether an `apply` acts on report, stored or

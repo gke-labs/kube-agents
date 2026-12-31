@@ -2,9 +2,11 @@ package coreagent_test
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -113,7 +115,7 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 	t.Parallel()
 	text := load(t, triagePersonaDir).Instructions
 	norm := normalizeMarkdown(text)
-	for what, pinned := range map[string]string{"the confirm-the-target block": confirmTargetBlockTriage, "the read-only rule": readOnlyRule} {
+	for what, pinned := range map[string]string{"the confirm-the-target block": confirmTargetBlock, "the read-only rule": readOnlyRule} {
 		if !strings.Contains(norm, normalizeMarkdown(pinned)) {
 			t.Errorf("instructions.md no longer carries %s", what)
 		}
@@ -160,18 +162,126 @@ func TestTheTriagePersonaStatesItsRedLinesAndDefaults(t *testing.T) {
 	}
 }
 
-// triageOpenPullRequestRow is the whole open_pull_request row of §2's table:
+// triageOpenPullRequestRow is the whole open_pull_request row of §6's table:
 // every value gets the one To authorize wording, as nothing opens a pull
 // request before an apply reply.
 const triageOpenPullRequestRow = "| `open_pull_request` | `true`, `false`           | `false`      | Nothing yet: every value, `true` included, gets the single `To authorize:` wording (§8), as nothing opens the Pull Request until an `apply` reply. |"
-
-// confirmTargetBlockTriage is the cluster persona's first step with its
-// cross-reference to the command-policy rule renumbered (§3 here).
-var confirmTargetBlockTriage = strings.Replace(confirmTargetBlock, "allowed one (§2)", "allowed one (§3)", 1)
 
 // Every file the triage persona's rendered text points at resolves where a
 // profile worker reads it, as for the cluster persona (#9029).
 func TestTheTriagePersonasFileReferencesResolveOnTheWorker(t *testing.T) {
 	t.Parallel()
 	assertPersonaFileReferencesResolve(t, triagePersonaDir)
+}
+
+// triageCitedSections is each instructions.md section the copied skills cite,
+// with its heading in the cluster persona and in the triage persona. The skills
+// are the cluster's files, so a cited number must name the same rule in both.
+var triageCitedSections = map[string][2]string{
+	"1": {"## 1. Your task", "## 1. Your task"},
+	"2": {"## 2. Scope and red lines", "## 2. Scope and red lines"},
+	"3": {"## 3. Working efficiently", "## 3. Working efficiently"},
+	"5": {"## 5. Skills", "## 5. Skills"},
+	"7": {"## 7. Systematic debugging and root cause analysis", "## 7. Root cause, not symptom"},
+	"9": {"## 9. The result", "## 9. Length"},
+}
+
+// The skills the triage persona copies from the cluster persona cite the
+// cluster's instructions.md by section number. The triage instructions keep
+// those numbers, each for the triage persona's nearest rule, so no cited
+// section points one off.
+func TestTheTriagePersonaKeepsTheSectionNumbersItsSkillsCite(t *testing.T) {
+	t.Parallel()
+	cluster := load(t, clusterPersonaDir).Instructions
+	triage := load(t, triagePersonaDir).Instructions
+	cited := map[string]bool{}
+	err := filepath.WalkDir(filepath.Join(triagePersonaDir, "skills"), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, m := range citedSectionRE.FindAllSubmatch(raw, -1) {
+			for _, n := range m[1:] {
+				if len(n) > 0 {
+					cited[string(n)] = true
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cited) == 0 {
+		t.Fatal("no skill cites an instructions.md section; the pattern no longer matches the skills")
+	}
+	for n := range cited {
+		headings, ok := triageCitedSections[n]
+		if !ok {
+			t.Errorf("a skill cites instructions.md §%s, which triageCitedSections doesn't pin: add the section's heading in both personas", n)
+			continue
+		}
+		if !hasHeading(cluster, headings[0]) {
+			t.Errorf("cluster instructions lack %q, which the skills cite as §%s", headings[0], n)
+		}
+		if !hasHeading(triage, headings[1]) {
+			t.Errorf("triage instructions lack %q: the skills cite §%s for the cluster's %q", headings[1], n, headings[0])
+		}
+	}
+}
+
+var citedSectionRE = regexp.MustCompile("`instructions\\.md`\\s+§(\\d+)(?:\\s+and\\s+§(\\d+))?")
+
+func hasHeading(text, heading string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.TrimSpace(line) == heading {
+			return true
+		}
+	}
+	return false
+}
+
+// triageInFileReferences is each section reference inside the triage
+// instructions, by the words around it, with the section it must name. A new
+// reference needs a row here, so a renumbering can't leave one pointing off.
+var triageInFileReferences = map[string]string{
+	"three report parameters (§%s)":          "6",
+	"retried once with an allowed one (§%s)": "2",
+	"in the format of §%s for":               "8",
+	"for the report kind §%s picks":          "6",
+	"will not serve the target (§%s)":        "1",
+	"name the skill they need (§%s)":         "8",
+	"Which report format of §%s you write":   "8",
+	"`To authorize:` wording (§%s)":          "8",
+	"and open no Pull Request (§%s)":         "2",
+	"`open_pull_request` says (§%s)":         "6",
+	"`gitops` is `none`** (§%s)":             "6",
+}
+
+// The triage instructions read each optional report parameter with its own
+// printenv (the worker sets only the parameters a task carries, and one
+// printenv of several exits 1 when any is unset), and each section reference
+// inside them names the section it means.
+func TestTheTriageInstructionsReadEachParameterAndReferToTheirOwnSections(t *testing.T) {
+	t.Parallel()
+	text := load(t, triagePersonaDir).Instructions
+	for _, env := range []string{"PROFILE_TASK_REPORT", "PROFILE_TASK_OPEN_PULL_REQUEST", "PROFILE_TASK_GITOPS"} {
+		if !strings.Contains(text, "`printenv "+env+"`") {
+			t.Errorf("instructions don't read %s with its own `printenv %s`", env, env)
+		}
+	}
+	if regexp.MustCompile(`printenv PROFILE_TASK_(REPORT|OPEN_PULL_REQUEST|GITOPS) PROFILE_TASK_`).MatchString(text) {
+		t.Error("instructions read two report parameters with one printenv, which exits 1 when either is unset")
+	}
+	for context, n := range triageInFileReferences {
+		if want := fmt.Sprintf(context, n); !strings.Contains(text, want) {
+			t.Errorf("instructions lack %q", want)
+		}
+	}
+	if got, want := strings.Count(text, "§"), len(triageInFileReferences); got != want {
+		t.Errorf("instructions hold %d section references, triageInFileReferences pins %d: pin each new one", got, want)
+	}
 }

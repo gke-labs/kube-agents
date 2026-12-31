@@ -9631,7 +9631,8 @@ def _inject_stall_update(
 # `gitops-drift`, or closed/aborted without starting legacy for `ccc-stockout`.
 #
 # The answer is the decision and where the alert went, and nothing the task is
-# built from: no prompt, profile, parameters or idempotency key. The bearer is
+# built from: no prompt, profile, free-text parameter or idempotency key. An
+# allow may carry enumerated task parameters (_gate_task_parameters). The bearer is
 # the inject route's, so the route gives a caller nothing `/inject` did not.
 # Nothing calls it until a watcher finds `triage-gate` in `/healthz` and is
 # switched on to submit; `/inject` is unchanged by it.
@@ -9654,6 +9655,12 @@ TRIAGE_GATE_BUDGET_S = 8.0
 TRIAGE_GATE_DECIDING = "deciding"
 TRIAGE_GATE_FAILED = "failed"
 TRIAGE_GATE_DECIDING_RETRY_AFTER_S = 30
+# The allow answer's `task_parameters`: enumerated values the watcher may copy
+# into its task's parameters, never free text (`_gate_task_parameters`).
+GATE_TASK_PARAMETERS_KEY = "task_parameters"
+GATE_PARAM_GITOPS = "gitops"
+GATE_GITOPS_REGISTERED = "registered"
+GATE_GITOPS_NONE = "none"
 # A routed send is not started with less than this left of the budget.
 TRIAGE_GATE_MIN_SEND_S = 2.0
 # How long an allowed row waits for /started, /legacy or /closed before the store hands
@@ -10671,6 +10678,24 @@ def _gate_alert_answer(outcome: _AlertOutcome) -> Dict[str, Any]:
     return alert
 
 
+def _gate_task_parameters(kind: Any) -> Dict[str, str]:
+    """The allow answer's task parameters for an event of ``kind``: empty when there are none.
+
+    A drift record gets ``gitops``, ``registered`` or ``none``, from the check
+    `_drift_task_body` makes; an unknown answer leaves it out, and absent means
+    the persona's "registered" wording. This map is where an
+    ``open_pull_request`` sibling can go later.
+    """
+    if kind != INJECT_KIND_DRIFT:
+        return {}
+    registered = _gitops_repo_registered()
+    if registered is True:
+        return {GATE_PARAM_GITOPS: GATE_GITOPS_REGISTERED}
+    if registered is False:
+        return {GATE_PARAM_GITOPS: GATE_GITOPS_NONE}
+    return {}
+
+
 @app.post("/v1/triage-gate", dependencies=[Depends(verify_api_key)])
 def triage_gate(
     request_data: Dict[str, Any],
@@ -10683,7 +10708,8 @@ def triage_gate(
     ``duplicate_of``, ``pull_request``, ``ledger_row_id`` and ``session_id``; on
     allow, ``alert`` with its ``status``, ``gateway_held`` and ``thread_id``, and
     its ``platform`` and ``chat_id`` too when the gateway holds the thread and
-    named its chat (`_gate_alert_answer`): what a thread delivery into it names.
+    named its chat (`_gate_alert_answer`): what a thread delivery into it names;
+    and ``task_parameters`` when the event has any (`_gate_task_parameters`).
     A 200 is a decision. Anything else means the gate could not decide: 400 for
     a request it does not serve, 413 for an event over the byte cap
     (``GATE_MESSAGE_MAX_BYTES``), 503 for a gate that failed or ran out of time.
@@ -10773,6 +10799,9 @@ def triage_gate(
         outcome = _gate_post_alert(session_id, alert, deadline, background_tasks)
         answer["ledger_row_id"] = str(row_id)
         answer["alert"] = _gate_alert_answer(outcome)
+        task_parameters = _gate_task_parameters(kind)
+        if task_parameters:
+            answer[GATE_TASK_PARAMETERS_KEY] = task_parameters
         _record_gate_allow(row_id, answer, payload, outcome.notice, alert)
     except Exception as exc:
         # Released before the 503, so the watcher's retry is gated again
@@ -12407,14 +12436,14 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
 _INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
 
 # The incident sources whose reports an `apply` acts on (POST
-# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE).
-# The A2A gateway's triage reports (INCIDENT_TRIAGE_SOURCE) are stored and
-# relayed but not on it: an apply under one is refused until the source is
-# added here with its eval case and a producer.
+# /v1/incidents/apply): the kanban notifier's rows (kanban_notifier.INCIDENT_SOURCE),
+# and the A2A gateway's triage reports posted into an alert's thread
+# (a2a-triage), which the gateway keeps only for a completed run whose report
+# offers options, first one kept (a2a/lib/triageincident.go).
 # A source is added here, in incident_context.APPLY_SOURCES and in the A2A
 # gateway's incidentApplySources (a2a/lib/incidentoffers.go) together;
 # TestIncidentApplySourcesMatchThePythonCopies holds the three in step.
-INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage"})
+INCIDENT_APPLY_SOURCES = frozenset({"kanban-triage", "a2a-triage"})
 
 # The source the cron relay's in-process write names its rows with
 # (_store_incident_report). Not on INCIDENT_APPLY_SOURCES.
@@ -12422,8 +12451,7 @@ INCIDENT_RELAY_SOURCE = "cron-relay"
 
 # The A2A gateway's triage source. The hermes-bridge stores it only for a
 # report that offers options, first one kept, so the store holds a write
-# under it to the same: a report that offers options, and never replace. Not
-# on INCIDENT_APPLY_SOURCES yet, so an apply under such a row answers 409.
+# under it to the same: a report that offers options, and never replace.
 INCIDENT_TRIAGE_SOURCE = "a2a-triage"
 
 # kanban_notifier.actionable_report's patterns, copied because the notifier is
@@ -12485,14 +12513,12 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
     row with any other source stays as it was, and the answer is ``stored``
     either way, as for any write without ``replace``.
 
-    A write under the A2A gateway's ``a2a-triage`` (INCIDENT_TRIAGE_SOURCE)
-    is plain first-write-wins: it takes over no row, not even a '' one, so
-    it never displaces a card's report stored before the notifier named its
-    rows, and it keeps to that if the source is added to
-    INCIDENT_APPLY_SOURCES. It is refused with 400 when it sets ``replace``
-    or its report offers no options: the hermes-bridge sends it only for a
-    report that offers options, without replace. It is stored, but an
-    `apply` under it answers 409 while the source is off the apply list.
+    A write under the A2A gateway's ``a2a-triage`` (INCIDENT_TRIAGE_SOURCE),
+    the other apply source, is plain first-write-wins: it takes over no row,
+    not even a '' one, so it never displaces a card's report stored before
+    the notifier named its rows. It is refused with 400 when it sets
+    ``replace`` or its report offers no options: the hermes-bridge sends it
+    only for a report that offers options, without replace.
     """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
@@ -12526,9 +12552,8 @@ def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
             elif source in INCIDENT_APPLY_SOURCES and source != INCIDENT_TRIAGE_SOURCE:
                 # The kanban notifier's write also takes over a row that
                 # names no source; a row any other writer named stays as it
-                # was. a2a-triage takes over nothing (the else below), even
-                # once it is on the apply list, so it can't displace an
-                # unnamed card's report.
+                # was. a2a-triage takes over nothing (the else below), so it
+                # can't displace an unnamed card's report.
                 conn.execute(
                     "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
                     "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "

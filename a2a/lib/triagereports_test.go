@@ -51,7 +51,7 @@ var triageReportParamValues = map[string][]string{
 // Every report of the corpus is kept under a2a-triage exactly when it is
 // labelled actionable: ActionableReport, the gate the gateway and the bridge
 // apply, and IncidentOffersFix under a source on the apply list (the kanban
-// notifier's; a2a-triage is not on it yet), so an apply acts on it there. Each
+// notifier's and a2a-triage), so an apply acts on it there. Each
 // report kind has both an actionable report and one that is not, so a gate
 // that takes everything, or nothing, of one kind fails here.
 func TestTheTriageReportCorpusIsKeptExactlyWhenActionable(t *testing.T) {

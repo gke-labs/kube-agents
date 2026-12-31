@@ -68,7 +68,7 @@ POST_TIMEOUT_S = 2
 # step). An `apply` under a report from any other source, or one that offers no
 # options (_offers_options), is not recorded and gets NOTHING_TO_APPLY in place
 # of the report.
-APPLY_SOURCES = frozenset({"kanban-triage"})
+APPLY_SOURCES = frozenset({"kanban-triage", "a2a-triage"})
 NOTHING_TO_APPLY = "[There is nothing to apply in this thread: its report offers no fix to apply. Do not act on any earlier report for this apply; tell the user there is nothing to apply.]"
 # kanban_notifier.actionable_report's patterns, copied for the same reason; one
 # shared test table holds every copy to the same answers.

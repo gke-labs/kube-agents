@@ -18438,21 +18438,14 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self._store("## What to do\n- **Option A (Other):** other.\n", "kanban-triage")
         self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "kanban-triage"))
 
-    def test_the_apply_sources_are_the_notifiers_today(self):
-        self.assertEqual(
-            session_kv_server.INCIDENT_APPLY_SOURCES,
-            frozenset({"kanban-triage"}),
-            "a2a-triage may be added to the apply list only together with the eval case "
-            "remediation-triage-a2a-triage-option-reply-opens-that-option and a producer",
-        )
+    def test_the_apply_sources_are_the_notifiers_and_the_gateways_triage(self):
+        self.assertEqual(session_kv_server.INCIDENT_APPLY_SOURCES, frozenset({"kanban-triage", "a2a-triage"}))
 
-    def test_a_stored_gateway_triage_report_offering_options_is_not_applied(self):
-        # Stored (the write passes the store gate) but off the apply list,
-        # so an apply under it answers 409 and records nothing.
+    def test_a_gateway_triage_report_offering_options_is_recorded(self):
         self._store(APPLY_OFFERS_REPORT, "a2a-triage")
-        self.assertEqual(self._row(), (APPLY_OFFERS_REPORT, "a2a-triage"))
-        self.assertEqual(self._apply().status_code, 409)
-        self.assertEqual(self._applies(), 0)
+        response = self._apply()
+        self.assertEqual((response.status_code, response.json()), (200, {"status": "recorded"}))
+        self.assertEqual(self._applies(), 1)
 
     def test_a_gateway_triage_failure_notice_is_refused(self):
         # The store refuses to keep it, so an apply under the thread finds no
@@ -18492,6 +18485,13 @@ class TestIncidentApplyActsOnlyOnReportsThatOfferAFix(unittest.TestCase):
         self.assertEqual(self._apply().status_code, 409)
         self.assertEqual(self._applies(), 0)
 
+    def test_a_store_from_before_a2a_triage_acts_on_no_such_row(self):
+        # Rolled back to a release whose list is the notifier's alone, an
+        # a2a-triage row is any other writer's: 409, nothing recorded.
+        self._store(APPLY_OFFERS_REPORT, "a2a-triage")
+        with patch.object(session_kv_server, "INCIDENT_APPLY_SOURCES", frozenset({"kanban-triage"})):
+            self.assertEqual(self._apply().status_code, 409)
+        self.assertEqual(self._applies(), 0)
 
 
 class TestIncidentAppliesMigration(unittest.TestCase):
@@ -19267,6 +19267,50 @@ class TestTriageGate(unittest.TestCase):
         payload = self._drift()
         first = self._gate(payload).json()
         self.assertEqual(self._gate(payload).json(), first)
+        self.assertEqual(len(self.posts), 1)
+
+    # -- the task parameters ---------------------------------------------------
+
+    def _gate_with_gitops(self, payload, registered, session_id=None):
+        with patch.object(session_kv_server, "_gitops_repo_registered", return_value=registered):
+            return self._gate(payload, session_id=session_id).json()
+
+    def test_an_allowed_drift_record_names_whether_a_gitops_repo_is_registered(self):
+        for registered, want in ((True, {"gitops": "registered"}), (False, {"gitops": "none"})):
+            with self.subTest(registered=registered):
+                body = self._gate_with_gitops(self._drift(), registered)
+                self.assertEqual(body["decision"], "allow")
+                self.assertEqual(body["task_parameters"], want)
+
+    def test_an_unknown_registry_answer_leaves_the_task_parameters_out(self):
+        body = self._gate_with_gitops(self._drift(), None)
+        self.assertEqual(body["decision"], "allow")
+        self.assertNotIn("task_parameters", body)
+
+    def test_an_event_gets_no_task_parameters(self):
+        for registered in (True, False):
+            with self.subTest(registered=registered):
+                body = self._gate_with_gitops(self._event(), registered)
+                self.assertEqual(body["decision"], "allow")
+                self.assertNotIn("task_parameters", body)
+
+    def test_a_drift_record_the_gate_does_not_allow_gets_no_task_parameters(self):
+        with patch.object(session_kv_server, "_claim_alert_quota", return_value=(False, 2)):
+            body = self._gate_with_gitops(self._drift(), True)
+        self.assertEqual(body["decision"], "suppressed")
+        self.assertNotIn("task_parameters", body)
+
+    def test_a_replayed_drift_allow_returns_the_recorded_task_parameters(self):
+        payload = self._drift()
+        first = self._gate_with_gitops(payload, True)
+        with closing_db() as conn:
+            record = conn.execute(
+                "SELECT gate_record FROM intercepted_events WHERE id = ?", (int(first["ledger_row_id"]),)
+            ).fetchone()[0]
+        self.assertEqual(json.loads(record)["answer"]["task_parameters"], {"gitops": "registered"})
+        # The registry changed since: the replay is the recorded answer, not a new decision.
+        replayed = self._gate_with_gitops(payload, False, session_id="k8s-evt-other")
+        self.assertEqual(replayed, first)
         self.assertEqual(len(self.posts), 1)
 
     def test_a_budget_overrun_queues_the_post_rather_than_answer_503(self):

@@ -88,6 +88,37 @@ func IsIncidentApply(text, report string) bool {
 	return strings.Contains(incidentOptionText(report), option)
 }
 
+// IncidentApplyNamesOption reports whether text, a reply of an apply's shape,
+// names its option in report by the option's text: an option button's reply
+// whose label is that option's title in report (as IsIncidentApply reads
+// it), or `apply`/`apply B` followed by `:` and option text. A bare `apply`,
+// or one naming a letter alone, names none, since the same reply reads the
+// same under any report with that letter. So does text of the button's shape
+// whose label is no title in report ("yes — apply Option B"), which is read
+// as typed.
+func IncidentApplyNamesOption(text, report string) bool {
+	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
+		return true
+	}
+	cleaned := stripIncidentMarkup(stripStruck(text))
+	rest := cleaned
+	if lead := incidentApplyLead.FindStringIndex(cleaned); lead != nil {
+		rest = cleaned[lead[1]:]
+	}
+	m := incidentApplyRe.FindStringSubmatchIndex(rest)
+	if m == nil {
+		return false
+	}
+	start, end := m[2], m[3]
+	if start < 0 {
+		start, end = m[4], m[5]
+	}
+	if start < 0 {
+		return false
+	}
+	return strings.TrimRight(incidentOptionText(rest[start:end]), incidentApplyTextEnd) != ""
+}
+
 const (
 	// incidentApplyMarkup is the hook's _APPLY_MARKUP: characters dropped
 	// before matching.
