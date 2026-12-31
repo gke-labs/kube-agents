@@ -11,16 +11,29 @@ three ways:
 
 - **declared**: what the chart and the operator render today, read from `charts/kube-agents/values.yaml`
   and `charts/kube-agents/files/footprint.yaml`;
-- **measured**: observed on one production fleet of 29 clusters and 44,224 nodes, where the defaults
-  gave broker restarts, disk-pressure evictions and audit sweeps that failed their gate;
+- **measured**: observed on two fleets: one production fleet of 29 clusters and 44,224 nodes (where
+  defaults gave broker restarts, disk-pressure evictions, and failed audit sweeps), and one
+  40-to-42-cluster test fleet of small nodes;
 - **modeled**: derived from those two, or from public list prices. A modeled figure is a starting
   point to measure against on your own install.
 
+## What works today
+
+One kube-agents install has no certified upper bound yet.
+
+| Status                                | Fleet shape                                                                                                         | Basis    | What to expect                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Works today (small clusters)          | 40 clusters (248 nodes, 7,643 Deployments, 17,385 pods, 1,683 namespaces), expanded to 42 clusters and 253 nodes    | measured | Held 40 hours at test-harness sizes (agent 8 vCPU / 16 GB, proxy 8 vCPU / 8 GB, watcher 2 vCPU / 4 GB, shell 2 vCPU / 2 GiB) with zero OOM kills. At 5 concurrent questions the proxy refused 2 commands; at 8 it restarted once (shell hit 93% to 94%). First-run watcher missed clusters until restart. Fleet-wide questions took 10 to 25 minutes alone (10-cluster subsets: 26 to 37 minutes). The 7-to-12-hour Stall Watch pass was derived from one pre-batching run. Steady 12-hour soak tokens ran about $398 per day at list price (bursts: $60 to $70 per hour). |
+| Production baseline (large clusters)  | 29 clusters, 44,224 nodes (workload, pod, and node-pool counts not recorded)                                        | measured | Default pod sizes hit broker restarts, disk-pressure evictions, and failed audit sweeps. This fleet set the `fleet` tier's cluster and node rows.                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Next target (pending full validation) | 60 clusters, 3,000 nodes, 1,680 node pools, 3,900 controllers, 30,000 pods                                          | modeled  | Fits on the `fleet` tier with a 32 GiB data claim under the 50 GiB default. Validation on GKE Standard host clusters and full live-API load remain open.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Unsupported on one install today      | Multi-thousand-cluster estates (for example, 2,500 clusters) or XL shapes (illustrative: 50 clusters × 2,000 nodes) | modeled  | Split across multiple installs by environment, region, or line of business; see [Single-install limits](#single-install-limits).                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+
 ## Tiers
 
-The tier is the largest row any metric lands in. The thresholds are modeled: the `fleet`
-column is where the measured fleet sat, and the `medium` band is where the defaults start to
-need the raises below.
+Under `sizingProfile: auto` (within namespace `ResourceQuota`, `LimitRange`, and surge capacity),
+crossing any row except host-cluster objects switches pod sizes into that tier. The thresholds are
+modeled: the `fleet` column's cluster and node rows match where the 29-cluster measured fleet sat,
+and the `medium` band is where defaults start to need raises.
 
 | Metric                                                              | `small` (chart default) | `medium`         | `fleet`        |
 | ------------------------------------------------------------------- | ----------------------- | ---------------- | -------------- |
@@ -35,10 +48,9 @@ need the raises below.
 
 (`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` and steps up on every row above except the host cluster's objects, which the operator does not read.)
 
-The `fleet` column has no upper bound, and the page's figures are not sized for every fleet in
-it. The measured fleet had 29 clusters. [A fleet of 60 clusters](#a-fleet-of-60-clusters) works
-a shape with more clusters through the page; that the shape fits is modeled, not measured. Past
-the measured fleet on any row, measure on your own install before you rely on a figure here.
+[A fleet of 60 clusters](#a-fleet-of-60-clusters) works a larger cluster count through the page as
+a modeled shape. Past the measured fleets in [What works today](#what-works-today), measure on your
+own install before relying on a figure here.
 
 The host-cluster row is the one that sizes the operator. The manager caches every Deployment,
 StatefulSet, Service, ConfigMap, ServiceAccount, PersistentVolumeClaim, NetworkPolicy,
@@ -335,15 +347,22 @@ Beyond pod and volume sizing, one PlatformAgent installation has hard CRD, runti
 object caps. Full field semantics live on the [PlatformAgent CRD](/operator/platformagent-crd/) and
 [PlatformAgent fields](/operator/platformagent-fields/#spec) pages.
 
-| Surface                                          | Limit                                          | Behaviour at the cap                                                                                                                                              |
-| ------------------------------------------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec.integration.repositories`                  | 2,000 entries (at most one `role: gitops`)     | Refused by CRD validation; see [`spec.integration.repositories`](/operator/platformagent-crd/#specintegrationrepositories)                                        |
-| `spec.schedules.unattendedWrites[].repositories` | 32 entries per schedule entry (64 entries max) | Refused by CRD validation; see [Unattended writes of a schedule](/operator/platformagent-crd/#unattended-writes-of-a-schedule)                                    |
-| `spec.scope.maxProjects`                         | Default 100, range 1 to 5,000                  | Counts the management project too; extra projects read `over-cap` with existing profiles kept and none created                                                    |
-| Explicit lists under `spec.scope`                | 100 entries per list                           | Covers `projects`, `folders`, `organizations`, `sharedVpcHosts`, `metricsScopes`, and `exclude` lists; see [`spec.scope`](/operator/platformagent-crd/#specscope) |
-| Cluster Agent profile creation rate              | 100 profiles per reconcile run (default)       | Set by `BOOTSTRAP_MAX_CREATES_PER_TICK` in `platformAgent.deployment.env` (CR: `spec.deployment.env`); remaining clusters wait for later hourly runs              |
-| Pull request conversation reads                  | 1,000 comments per pull request                | Threads past the ceiling return truncated and the sweep holds rather than acting on a partial conversation                                                        |
-| Fleet-sized ConfigMaps                           | 1 MiB data, 256 KiB annotations (Kubernetes)   | Bounds `<agent>-a2a-dispatch`, `<agent>-a2a-profile-names`, and each token-minter shard                                                                           |
+| Surface                                          | Limit                                                     | Behaviour at the cap                                                                                                                                                                                                                                               |
+| ------------------------------------------------ | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `spec.integration.repositories`                  | 2,000 entries (at most one `role: gitops`)                | Refused by CRD validation; see [`spec.integration.repositories`](/operator/platformagent-crd/#specintegrationrepositories)                                                                                                                                         |
+| `spec.schedules.unattendedWrites[].repositories` | 32 entries per schedule entry (64 entries max)            | Refused by CRD validation; see [Unattended writes of a schedule](/operator/platformagent-crd/#unattended-writes-of-a-schedule)                                                                                                                                     |
+| `spec.scope.maxProjects`                         | Default 100, range 1 to 5,000                             | Counts the management project too; extra projects read `over-cap` with existing profiles kept and none created                                                                                                                                                     |
+| Explicit lists under `spec.scope`                | 100 entries per list                                      | Covers `projects`, `folders`, `organizations`, `sharedVpcHosts`, `metricsScopes`, and `exclude` lists; see [`spec.scope`](/operator/platformagent-crd/#specscope)                                                                                                  |
+| Cluster Agent profile creation rate              | 100 profiles per reconcile run (default)                  | Set by `BOOTSTRAP_MAX_CREATES_PER_TICK` in `platformAgent.deployment.env` (CR: `spec.deployment.env`); remaining clusters wait for later hourly runs                                                                                                               |
+| Pull request conversation reads                  | 1,000 comments per pull request                           | Forge and post-merge reads hold on truncation; stale-close and persists checks log a warning and treat the thread as empty                                                                                                                                         |
+| Audit ledger comment reads                       | 1,000 comments per issue                                  | Precheck and clean-close hold on truncation; start and findings-present finish log a warning and treat the thread as empty                                                                                                                                         |
+| Open GitHub issue polling                        | 100 newest unaddressed open issues                        | Resolver ranks the newest 100 unaddressed open issues per poll; older issues wait until newer ones close or receive a resolver skip label (for example `status:in-progress`, `agent:ignore`, or `status:resolved`)                                                 |
+| Delegated fan-out run width                      | 256 clusters per script run (16 by 16); 10 by 1 otherwise | Script-run parents reach 16 rounds of 16 clusters (reducible with `A2A_SCRIPT_DELEGATION_ROUNDS_MAX`); non-script parents stop at 10 and 1 round. Past 1,024 clusters the gateway rotates its daily window; between 257 and 1,024, the script keeps its own cursor |
+| Default 50 GiB data claim                        | About 163 profiles (passes 50 GiB above 107)              | Set `platformAgent.storage.expectedClusterProfiles` above roughly 100 clusters; see [The data volume](#the-data-volume)                                                                                                                                            |
+| NATS metrics exporter                            | Past about 2,000 consumers (roughly 1,000 clusters)       | Nears its 192 MiB limit (measured 90 MiB at 2,000, 121 MiB at 5,000); without bursting on Autopilot, scrapes outlast the interval between roughly 2,000 and 3,000 consumers                                                                                        |
+| Single-cluster full Pod JSON list                | About 14 GiB at 100,000 pods                              | Admission refuses `kubectl get pods -A -o json` at default or `fleet` limits (shell, broker, and session Pods); `-l` and `--field-selector` bypass the cost gate regardless of match count                                                                         |
+| Unbucketed dispatcher grants                     | About 650 two-tier profiles (roughly 1,100 single-tier)   | Applies only with `A2A_DISPATCHER_BUCKETED_GRANTS=false`; writes every profile's grants into `<agent>-a2a-authmap-<n>` (768 KiB shard cap, less 256 B envelope and 32 KiB draining reserve) and leaves newer profiles unbound past it                              |
+| Fleet-sized ConfigMaps                           | 1 MiB data, 256 KiB annotations (Kubernetes)              | Bounds `<agent>-a2a-dispatch`, `<agent>-a2a-profile-names`, and each `github-token-minter-config` shard                                                                                                                                                            |
 
 Use folder, organization, Shared VPC host, or Metrics Scope selectors instead of hand-listing more
 than 100 projects, and raise `spec.scope.maxProjects` to match the resolved project count. Each
