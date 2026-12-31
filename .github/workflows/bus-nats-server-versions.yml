@@ -9,7 +9,11 @@ name: Bus nats-server Version Tests
 # of those versions, through internal/bustest (#8350):
 #
 #   - busmigrate's one-to-three restore (the #8057 shape) and its subject
-#     append, on a real server;
+#     append, on a real server. The one-to-three restore tests (with the
+#     re-run below) run only on a version at or above the operator's
+#     one-to-three floor, 2.12.8: below it a raise after a restore can crash
+#     the server (nats-server 44b6d0b730), and the operator refuses that run,
+#     which the floor's own real-server test checks on every row instead;
 #   - the restore's age check admitting a stream the server trims late to its
 #     max_age, and a snapshot answering before its data moves (#8938): both
 #     are server timing the check depends on;
@@ -27,8 +31,9 @@ name: Bus nats-server Version Tests
 #   - Kill sending SIGKILL and no graceful stop: version-independent (a fake
 #     server), run here because the #7104 shape needs an abrupt loss;
 #   - the bus version walk's gate reading three real servers' /varz and
-#     /jsz (#8445). That one has no embedded form: it skips unless the
-#     binary is set, so this workflow is the only place it runs.
+#     /jsz (#8445), and the one-to-three floor reading them. Those have no
+#     embedded form: they skip unless the binary is set, so this workflow is
+#     the only place they run.
 #   - in a2a, through its copy of bustest (#8505): an ephemeral consumer
 #     create with one of three servers killed (the #7104 shape, which can hang
 #     on any version before 2.14.8 without lib's bounded retry), a server
@@ -64,6 +69,7 @@ on:
       - "k8s-operator/internal/busmigrate/**"
       - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_grow_floor*"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
@@ -125,6 +131,7 @@ jobs:
               - "k8s-operator/internal/busmigrate/**"
               - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_grow_floor*"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
@@ -246,9 +253,27 @@ jobs:
           # exporting the binary fails the real-server-only test instead of
           # letting it skip while the job stays green (#8614).
           A2A_BUS_REAL_SERVER_REQUIRED: "1"
+          # The one-to-three floor (a2aBusGrowFloor): the operator starts no
+          # one-to-three run on a server below it, so the restore-then-raise
+          # tests run only on a version at or above it.
+          GROW_FLOOR: "2.12.8"
+          VERSION: ${{ matrix.version }}
         run: |
-          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion|TestAMaxConsumersChangeOnAnR3StreamFollowsTheServerVersion|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid|TestASnapshotAnswersBeforeItsDataMoves|TestAStreamAThreeToOneRunDidNotCarryComesBackWithItsData)$' \
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion|TestAMaxConsumersChangeOnAnR3StreamFollowsTheServerVersion|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheGrowFloorReadsRealServersAtTheirVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestASnapshotAnswersBeforeItsDataMoves|TestAStreamAThreeToOneRunDidNotCarryComesBackWithItsData)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
+          # Below the floor (the 2.11.17 hop) a raise after a restore can
+          # crash the server (nats-server 44b6d0b730, fixed in 2.12.8), and the
+          # operator refuses that run, which the real-server floor test above
+          # checks on every row; the restore-then-raise tests run from the
+          # floor up.
+          # An empty version would sort first and skip these tests green.
+          if [ -z "$VERSION" ]; then echo "the matrix row names no nats-server version" >&2; exit 1; fi
+          if [ "$(printf '%s\n%s\n' "$GROW_FLOOR" "$VERSION" | sort -V | head -n1)" = "$GROW_FLOOR" ]; then
+            go test -count=3 -run '^(TestOneToThreeKeepsTheBus|TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid)$' \
+              ./internal/busmigrate/
+          else
+            echo "nats-server $VERSION is below $GROW_FLOOR: the one-to-three restore tests are skipped; the operator refuses that run on it."
+          fi
 
       # Runs after a red operator step too, so one run shows both modules, but
       # never without the binary: these tests would run embedded instead.

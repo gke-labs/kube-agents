@@ -6327,11 +6327,23 @@ func a2aNATSReplicas(agent *agentv1alpha1.PlatformAgent) int {
 // keeps its count until the migration's phases convert it, and while one
 // runs it decides the count.
 func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	_, err := r.resolveA2ABusReplicasHeld(ctx, agent)
+	return err
+}
+
+// resolveA2ABusReplicasHeld is resolveA2ABusReplicas, and returns the
+// A2ABusMigrationHeld message when a one-to-three change waits for the bus
+// servers' NATS version (a2aBusGrowRefusalForStart), "" otherwise.
+func (r *PlatformAgentReconciler) resolveA2ABusReplicasHeld(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (held string, err error) {
 	running := 0
 	recorded := int(agent.Status.BusReplicas)
 	sts := &appsv1.StatefulSet{}
+	// liveSTS is the bus StatefulSet when one was read, for the servers'
+	// version read before a one-to-three run starts.
+	var liveSTS *appsv1.StatefulSet
 	switch err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); {
 	case err == nil && (recorded == 1 || recorded == 3):
+		liveSTS = sts
 		// A StatefulSet scaled by hand still holds the bus last resolved:
 		// its count is the record, not its live replicas (a scale from 1 to
 		// 3 or back would otherwise read as the bus's shape) and not the
@@ -6342,6 +6354,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// The same, with no record (an older CRD pruned it, or a first status
 		// write failed): the shape the StatefulSet was rendered with, never
 		// the claims. Only a cluster's template carries the route port.
+		liveSTS = sts
 		running = a2aNATSRenderedReplicas(sts)
 	case errors.IsNotFound(err):
 		for ordinal := a2aNATSMaxReplicas - 1; ordinal >= 0 && running == 0; ordinal-- {
@@ -6352,7 +6365,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 					running = ordinal + 1
 				}
 			case !errors.IsNotFound(err):
-				return err
+				return held, err
 			}
 		}
 		switch {
@@ -6373,7 +6386,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 			running = 3
 		}
 	default:
-		return err
+		return held, err
 	}
 	if running != 1 && running != 3 {
 		running = 0
@@ -6388,7 +6401,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 	}
 	if busMigrationActOnFailed(agent, metav1.Now()) {
 		if err := r.cleanupBusMigration(ctx, agent, agent.Status.BusMigration); err != nil {
-			return err
+			return held, err
 		}
 		// A one-to-three run given up may have cleared streams it never put
 		// back, on a count that never changed, so the provisioned-once
@@ -6398,7 +6411,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		if busMigrationLeg(agent.Status.BusMigration.Leg) != busMigrationShrink {
 			meta.RemoveStatusCondition(&agent.Status.Conditions, busProvisionedConditionType)
 			if err := r.deleteA2AProvisionJobs(ctx, agent, ""); err != nil {
-				return err
+				return held, err
 			}
 		}
 	}
@@ -6445,16 +6458,23 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		} else if want > running && busMigrationWouldStart(agent, want) {
 			// One server to three restores every stream from a snapshot
 			// under the caps this operator renders, behind a write freeze.
-			// A stream already over its cap would fail the restore with the
-			// bus frozen, so the run is refused before anything freezes.
-			if refusal := r.busMigrationStreamsOverCap(ctx, agent); refusal != "" {
+			// It waits while a server may be below a2aBusGrowFloor, where
+			// the run's raise after its restore can crash it: read from the
+			// servers themselves, since a pinned image, or a version record
+			// not yet seeded (the guard runs later in the pass) or
+			// unreadable, holds nothing above. A stream already over its cap
+			// would fail the restore with the bus frozen, so the run is
+			// refused before anything freezes.
+			if refusal := r.a2aBusGrowRefusalForStart(ctx, agent, running, want, liveSTS); refusal != "" {
+				held = r.noteBusMigrationWaitsForServerVersion(ctx, agent, want, running, refusal)
+			} else if refusal := r.busMigrationStreamsOverCap(ctx, agent); refusal != "" {
 				r.recordEvent(agent, corev1.EventTypeWarning, reasonA2ABusMigrationStreamsOverCap,
 					fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d, but no migration starts: %s; the bus keeps %d", want, running, refusal, running))
 			} else if err := r.startBusMigrationPersisted(ctx, agent, running, want); err != nil {
-				return err
+				return held, err
 			}
 		} else if err := r.startBusMigrationPersisted(ctx, agent, running, want); err != nil {
-			return err
+			return held, err
 		}
 	}
 	if run := agent.Status.BusMigration; run != nil && !busMigrationTerminal(busMigrationPhase(run.Phase)) && !busMigrationLegKnown(busMigrationLeg(run.Leg)) {
@@ -6465,14 +6485,14 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 			running = int(agent.Status.BusReplicas)
 		}
 		agent.Status.BusReplicas = int32(running) // #nosec G115 -- 1 or 3, or what the last pass recorded
-		return nil
+		return held, nil
 	}
 	if running != 0 && want == running {
 		// A person's request to recreate TASKS at the width the CR renders
 		// (the bus-reshape annotation): it starts only on a settled bus
 		// whose TASKS is narrower than that (busReshapeRefusal).
 		if err := r.maybeStartBusReshape(ctx, agent, running); err != nil {
-			return err
+			return held, err
 		}
 	}
 	if run := agent.Status.BusMigration; run != nil && !busMigrationTerminal(busMigrationPhase(run.Phase)) {
@@ -6480,7 +6500,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// the StatefulSet read mid-way.
 		n, err := r.advanceBusMigration(ctx, agent, time.Now())
 		if err != nil {
-			return err
+			return held, err
 		}
 		if busMigrationLeg(run.Leg) == busMigrationReshape {
 			// A reshape runs at the count the bus runs and never changes it.
@@ -6495,12 +6515,12 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 				// Deleted, the next pass runs a fresh one against the
 				// widened (or, if the run was undone, unchanged) TASKS.
 				if err := r.deleteA2AProvisionJobs(ctx, agent, ""); err != nil {
-					return err
+					return held, err
 				}
 			}
 		}
 		agent.Status.BusReplicas = int32(n) // #nosec G115 -- 1 or 3
-		return nil
+		return held, nil
 	}
 	// No migration under way: a new bus takes the field (or three), and an
 	// existing one keeps what it runs, including one whose last migration
@@ -6509,7 +6529,7 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		running = want
 	}
 	agent.Status.BusReplicas = int32(running) // #nosec G115 -- 1 or 3
-	return nil
+	return held, nil
 }
 
 // a2aBusMigrationStartAnnotation, set on the PlatformAgent to the last run's
@@ -8774,6 +8794,11 @@ type a2aProvisionState struct {
 	// renders the recorded image instead of the operator's own
 	// (guardA2ABusImage), "" otherwise.
 	busImageHeld string
+	// busGrowHeld is the A2ABusMigrationHeld message while a busReplicas
+	// change from one server to three waits for every bus server to report a
+	// NATS version a2aBusGrowFloor or later (a2aBusGrowRefusalForStart), ""
+	// otherwise.
+	busGrowHeld string
 	// busVersion is the A2ABusServerVersion condition the version walk calls
 	// for, and busWalkRequeue how soon it reads its gate again (#8031).
 	busVersion     a2aBusVersionState
@@ -9094,9 +9119,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// read before this would be last pass's, or the default.
 	state.busReplicasPersisted = agent.Status.BusReplicas
 	state.busMigrationPersisted, state.busMigrationCaptured = agent.Status.BusMigration.DeepCopy(), true
-	if err := r.resolveA2ABusReplicas(ctx, agent); err != nil {
+	busGrowHeld, err := r.resolveA2ABusReplicasHeld(ctx, agent)
+	if err != nil {
 		return state, fmt.Errorf("resolving the A2A bus's server count: %w", err)
 	}
+	state.busGrowHeld = busGrowHeld
 	r.noteA2ABusSingleServer(ctx, agent)
 	// A count change (a migration's phase moving the bus between one server
 	// and three) leaves streams that are not there until the migration puts
@@ -9315,6 +9342,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.busImageHeld = guard.message
 	state.busVersion, state.busWalkRequeue = guard.version, guard.requeue
+	state.busWalkRequeue = a2aBusGrowHeldRequeue(state.busGrowHeld, state.busWalkRequeue)
 	sts := buildA2ANATSStatefulSet(agent, confHash)
 	setA2ABusServerImage(sts, guard.image)
 	busHeld, err := r.a2aBusWaitsForCallout(ctx, agent, sts, calloutGeneration)

@@ -81,6 +81,7 @@ func TestAOneToThreeStartedThroughReconcileKeepsOneRunID(t *testing.T) {
 	setBusProvisionedCondition(agent, true, "provision-job", metav1.Now())
 	r, cl, req := a2aGateTestReconciler(t, agent, sts)
 	r.busStreamState = emptyBusStreams
+	busServersAtThePin(t, cl, r, agent)
 	ids := map[string]bool{}
 	for i := 0; i < 4; i++ {
 		// No conflict either: the pass's status writes go against the version
