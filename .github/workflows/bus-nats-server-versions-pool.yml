@@ -78,6 +78,7 @@ jobs:
               - "k8s-operator/internal/busmigrate/**"
               - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_grow_floor*"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
@@ -184,9 +185,27 @@ jobs:
         working-directory: k8s-operator
         env:
           A2A_BUS_REAL_SERVER_REQUIRED: "1"
+          # The one-to-three floor (a2aBusGrowFloor): the operator starts no
+          # one-to-three run on a server below it, so the restore-then-raise
+          # tests run only on a version at or above it.
+          GROW_FLOOR: "2.12.8"
+          VERSION: ${{ matrix.version }}
         run: |
-          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion|TestAMaxConsumersChangeOnAnR3StreamFollowsTheServerVersion|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid|TestASnapshotAnswersBeforeItsDataMoves|TestAStreamAThreeToOneRunDidNotCarryComesBackWithItsData)$' \
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion|TestAMaxConsumersChangeOnAnR3StreamFollowsTheServerVersion|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheGrowFloorReadsRealServersAtTheirVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestASnapshotAnswersBeforeItsDataMoves|TestAStreamAThreeToOneRunDidNotCarryComesBackWithItsData)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
+          # Below the floor (the 2.11.17 hop) a raise after a restore can
+          # crash the server (nats-server 44b6d0b730, fixed in 2.12.8), and the
+          # operator refuses that run, which the real-server floor test above
+          # checks on every row; the restore-then-raise tests run from the
+          # floor up.
+          # An empty version would sort first and skip these tests green.
+          if [ -z "$VERSION" ]; then echo "the matrix row names no nats-server version" >&2; exit 1; fi
+          if [ "$(printf '%s\n%s\n' "$GROW_FLOOR" "$VERSION" | sort -V | head -n1)" = "$GROW_FLOOR" ]; then
+            go test -count=3 -run '^(TestOneToThreeKeepsTheBus|TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid)$' \
+              ./internal/busmigrate/
+          else
+            echo "nats-server $VERSION is below $GROW_FLOOR: the one-to-three restore tests are skipped; the operator refuses that run on it."
+          fi
 
       - name: Run a2a's bus tests
         if: env.RUN == 'true' && !cancelled() && steps.fetch.outcome == 'success'
