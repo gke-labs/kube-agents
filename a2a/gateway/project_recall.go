@@ -358,8 +358,9 @@ func (g *Gateway) projectRecallParts(ctx context.Context, taskID, correlationID,
 		}
 		kept = append(kept, r)
 	}
-	// managed and project are the lists' lengths, so an install whose lists
-	// are missing or unmounted reads as zero, not as every repository refused
+	// managed and project are the counted entries' lengths (inside a served
+	// forge and its allowed paths), so an install whose lists are missing or
+	// unmounted reads as zero, not as every repository refused
 	// at random.
 	logArgs := []any{lib.LogKeyTask, taskID, correlationAttr(correlationID), "results", len(resp.Results), "kept", len(kept), "managed", len(asker.managed), "project", len(asker.project)}
 	for _, name := range slices.Sorted(maps.Keys(refused)) {

@@ -60,8 +60,9 @@ func gatewayProjectRecallRender(t *testing.T, agent *agentv1alpha1.PlatformAgent
 }
 
 // With the curator on and a planner named, the gateway gets the planner's
-// name, trimmed, the managed_repos and project_repos lists and the github_host
-// and served_forges keys (optional) at /etc/gitops and nothing else of the ConfigMap, and
+// name, trimmed, the managed_repos and project_repos lists and the github_host,
+// served_forges and served_forge_paths keys (optional) at /etc/gitops and
+// nothing else of the ConfigMap, and
 // the publish grant on the project query.
 func TestTheGatewayGetsTheProjectRecallInputsWhenAPlannerIsNamed(t *testing.T) {
 	t.Setenv(a2aCuratorEnvVar, "true")
@@ -81,9 +82,10 @@ func TestTheGatewayGetsTheProjectRecallInputsWhenAPlannerIsNamed(t *testing.T) {
 		{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},
 		{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},
 		{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},
+		{Key: gitopsStateServedForgePathsKey, Path: gitopsStateServedForgePathsKey},
 	}
 	if !slices.Equal(vol.ConfigMap.Items, want) {
-		t.Errorf("items = %+v, want managed_repos, project_repos, github_host and served_forges alone", vol.ConfigMap.Items)
+		t.Errorf("items = %+v, want managed_repos, project_repos, github_host, served_forges and served_forge_paths alone", vol.ConfigMap.Items)
 	}
 	if !mounted {
 		t.Error("the gateway container doesn't mount the list read-only at /etc/gitops")

@@ -2237,6 +2237,9 @@ func buildGitopsStateConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.Confi
 	if forges, ok := declaredServedForges(agent); ok {
 		data[gitopsStateServedForgesKey] = forges
 	}
+	if paths, ok := declaredServedForgePaths(agent); ok {
+		data[gitopsStateServedForgePathsKey] = paths
+	}
 
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{

@@ -76,13 +76,20 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 // whose GitHub host is github.com. Any other entry is left out, as the broker
 // leaves it out, so the gateway never counts a repository visible that the
 // broker would not let the planner read. When the broker serves no GitHub
-// forge at github.com (configuredServedForges), no entry counts; a
-// served_forges value that can't be read is an error.
+// forge at github.com (configuredServedForges), no entry counts, and an
+// entry outside that forge's allowed paths (configuredServedForgePaths) is
+// left out; a served_forges or served_forge_paths value that can't be read
+// is an error.
 func ConfiguredProjectRepos() ([]string, error) {
-	// served_forges first: a value that can't be read fails the list even
-	// when the list is missing or yields no key, so the refusal names it.
+	// served_forges and served_forge_paths first: a value that can't be
+	// read fails the list even when the list is missing or yields no key,
+	// so the refusal names it.
 	host := configuredGitHubHost()
 	served, err := configuredServedForges(host)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := configuredServedForgePaths()
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +108,7 @@ func ConfiguredProjectRepos() ([]string, error) {
 	if !served[githubRepoType+":"+githubCanonicalHost] {
 		return nil, nil
 	}
-	return slugs, nil
+	return slices.DeleteFunc(slugs, func(slug string) bool { return !servedForgePathAllows(paths, GitHubRepoKey(slug)) }), nil
 }
 
 // errProjectReposShape and errManagedReposShape are a list value that isn't
@@ -181,12 +188,17 @@ func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
 // each once, for the forge of each entry and the install's GitHub host. An
 // entry the broker skips is left out, and so is a key whose "<type>:<host>"
 // is no forge the broker serves (configuredServedForges), which the gate
-// keys but never matches. A served_forges value that can't be read is an
-// error.
+// keys but never matches, and a key outside its forge's allowed paths
+// (configuredServedForgePaths), which the forge's parse refuses. A
+// served_forges or served_forge_paths value that can't be read is an error.
 func ConfiguredManagedRepos() ([]string, error) {
 	// served_forges first, as ConfiguredProjectRepos reads it.
 	host := configuredGitHubHost()
 	served, err := configuredServedForges(host)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := configuredServedForgePaths()
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +214,9 @@ func ConfiguredManagedRepos() ([]string, error) {
 	if err != nil || len(keys) == 0 {
 		return keys, err
 	}
-	return slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil
+	return slices.DeleteFunc(keys, func(key string) bool {
+		return !served[repoKeyForge(key)] || !servedForgePathAllows(paths, key)
+	}), nil
 }
 
 // parseManagedReposStrict is the broker key of each entry, each once, or

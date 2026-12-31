@@ -1,9 +1,9 @@
 {
   "_comment": [
     "Which managed repositories the credential broker's gate admits on an install, and which the gateway's project recall counts.",
-    "forges is the broker's forge configuration (vcs-forges.json, null for none). served is the gitops-state served_forges value the operator writes for it, or null for an operator that predates the key, which leaves it absent. entries is managed_repos.",
-    "broker is the keys the gate matches: agents/platform/scripts/test_credential_proxy.py builds the forges with providers.registry and keeps the keys whose <type>:<host> is a built forge's name and hosts[0]. gateway is the keys a2a/memory ConfiguredManagedRepos returns (a2a/memory/served_forges_test.go). k8s-operator/internal/controller holds servedForgesJSON to served.",
-    "With served present the two columns are equal. Without it the gateway counts GitHub at the install's GitHub host alone, a subset."
+    "forges is the broker's forge configuration (vcs-forges.json, null for none). served is the gitops-state served_forges value the operator writes for it, and served_paths the served_forge_paths value (each served forge's allowedPaths, null for none), or null for an operator that predates the keys, which leaves them absent. entries is managed_repos.",
+    "broker is the keys the gate matches: agents/platform/scripts/test_credential_proxy.py builds the forges with providers.registry and keeps each listed key whose path its forge's parse accepts (inside allowedPaths) and whose <type>:<host> is a built forge's name and hosts[0]. gateway is the keys a2a/memory ConfiguredManagedRepos returns (a2a/memory/served_forges_test.go). k8s-operator/internal/controller holds servedForgesJSON to served and servedForgePathsJSON to served_paths.",
+    "With served and served_paths present the two columns are equal. Without them the gateway counts GitHub at the install's GitHub host alone, a subset."
   ],
   "cases": [
     {
@@ -11,6 +11,9 @@
       "forges": null,
       "github_host": "github.com",
       "served": ["github:github.com"],
+      "served_paths": {
+        "github:github.com": null
+      },
       "entries": [
         {
           "type": "github",
@@ -44,6 +47,10 @@
       ],
       "github_host": "github.com",
       "served": ["github:github.com", "gitlab:gitlab.com"],
+      "served_paths": {
+        "github:github.com": null,
+        "gitlab:gitlab.com": ["acme", "group"]
+      },
       "entries": [
         {
           "type": "github",
@@ -101,6 +108,10 @@
       ],
       "github_host": "github.com",
       "served": ["github:github.com", "gitlab:gitlab.example.com"],
+      "served_paths": {
+        "github:github.com": null,
+        "gitlab:gitlab.example.com": ["acme", "group"]
+      },
       "entries": [
         {
           "type": "gitlab",
@@ -161,6 +172,12 @@
         "gitea:git.example.com",
         "github:ghe.example.com"
       ],
+      "served_paths": {
+        "github:ghe.example.com": null,
+        "gitea:git.example.com": ["acme", "group"],
+        "bitbucket:bitbucket.org": ["acme", "group"],
+        "bitbucket-datacenter:bb.example.com": ["ACME", "group"]
+      },
       "entries": [
         {
           "type": "github",
@@ -220,6 +237,7 @@
       ],
       "github_host": "github.com",
       "served": null,
+      "served_paths": null,
       "entries": [
         {
           "type": "github",
@@ -246,6 +264,7 @@
       ],
       "github_host": "ghe.example.com",
       "served": null,
+      "served_paths": null,
       "entries": [
         {
           "type": "github",
@@ -258,6 +277,308 @@
       ],
       "broker": ["github:ghe.example.com/acme/web"],
       "gateway": ["github:ghe.example.com/acme/web"]
+    },
+    {
+      "name": "GitLab allowedPaths: a sibling, nested subgroups and a case variant",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "gitlab",
+          "host": "gitlab.example.com",
+          "tokenPath": "/var/run/forge-credentials/gitlab/token",
+          "allowedPaths": ["acme/infra", "Group/Sub"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": ["github:github.com", "gitlab:gitlab.example.com"],
+      "served_paths": {
+        "github:github.com": null,
+        "gitlab:gitlab.example.com": ["acme/infra", "Group/Sub"]
+      },
+      "entries": [
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/infra/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/infra-secret"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/infra-secret/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/group/sub/deep/proj"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/group/other/proj"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/group/subway/proj"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/GROUP/SUB/Cased"
+        }
+      ],
+      "broker": [
+        "gitlab:gitlab.example.com/acme/infra/app",
+        "gitlab:gitlab.example.com/group/sub/cased",
+        "gitlab:gitlab.example.com/group/sub/deep/proj"
+      ],
+      "gateway": [
+        "gitlab:gitlab.example.com/acme/infra/app",
+        "gitlab:gitlab.example.com/group/sub/cased",
+        "gitlab:gitlab.example.com/group/sub/deep/proj"
+      ]
+    },
+    {
+      "name": "Gitea allowedPaths: an owner and an owner/name",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "gitea",
+          "host": "git.example.com",
+          "tokenPath": "/var/run/forge-credentials/gitea/token",
+          "allowedPaths": ["acme", "Team/tool"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": ["gitea:git.example.com", "github:github.com"],
+      "served_paths": {
+        "github:github.com": null,
+        "gitea:git.example.com": ["acme", "Team/tool"]
+      },
+      "entries": [
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/acme/x"
+        },
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/acmex/y"
+        },
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/team/tool"
+        },
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/team/toolbox"
+        },
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/team/other"
+        },
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/ACME/Cased"
+        }
+      ],
+      "broker": [
+        "gitea:git.example.com/acme/cased",
+        "gitea:git.example.com/acme/x",
+        "gitea:git.example.com/team/tool"
+      ],
+      "gateway": [
+        "gitea:git.example.com/acme/cased",
+        "gitea:git.example.com/acme/x",
+        "gitea:git.example.com/team/tool"
+      ]
+    },
+    {
+      "name": "Bitbucket Cloud and Data Center: a workspace and a project key",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "bitbucket",
+          "host": "bitbucket.org",
+          "tokenPath": "/var/run/forge-credentials/bitbucket/token",
+          "allowedPaths": ["acme"]
+        },
+        {
+          "provider": "bitbucket-datacenter",
+          "host": "bb.example.com",
+          "tokenPath": "/var/run/forge-credentials/bitbucket-datacenter/token",
+          "allowedPaths": ["OPS"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": [
+        "bitbucket-datacenter:bb.example.com",
+        "bitbucket:bitbucket.org",
+        "github:github.com"
+      ],
+      "served_paths": {
+        "github:github.com": null,
+        "bitbucket:bitbucket.org": ["acme"],
+        "bitbucket-datacenter:bb.example.com": ["OPS"]
+      },
+      "entries": [
+        {
+          "type": "bitbucket",
+          "url": "https://bitbucket.org/acme/bb"
+        },
+        {
+          "type": "bitbucket",
+          "url": "https://bitbucket.org/ACME/Cased"
+        },
+        {
+          "type": "bitbucket",
+          "url": "https://bitbucket.org/other/bb"
+        },
+        {
+          "type": "bitbucket",
+          "url": "https://bitbucket.org/acme-corp/bb"
+        },
+        {
+          "type": "bitbucket-datacenter",
+          "url": "https://bb.example.com/OPS/repo"
+        },
+        {
+          "type": "bitbucket-datacenter",
+          "url": "https://bb.example.com/ops/lower"
+        },
+        {
+          "type": "bitbucket-datacenter",
+          "url": "https://bb.example.com/OPSX/repo"
+        },
+        {
+          "type": "bitbucket-datacenter",
+          "url": "https://bb.example.com/ACME/repo"
+        }
+      ],
+      "broker": [
+        "bitbucket-datacenter:bb.example.com/ops/lower",
+        "bitbucket-datacenter:bb.example.com/ops/repo",
+        "bitbucket:bitbucket.org/acme/bb",
+        "bitbucket:bitbucket.org/acme/cased"
+      ],
+      "gateway": [
+        "bitbucket-datacenter:bb.example.com/ops/lower",
+        "bitbucket-datacenter:bb.example.com/ops/repo",
+        "bitbucket:bitbucket.org/acme/bb",
+        "bitbucket:bitbucket.org/acme/cased"
+      ]
+    },
+    {
+      "name": "Azure DevOps allowedPaths: an organization and an organization/project",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "azure-devops",
+          "host": "dev.azure.com",
+          "tokenPath": "/var/run/forge-credentials/azure-devops/token",
+          "allowedPaths": ["contoso", "Fabrikam/web"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": ["azure-devops:dev.azure.com", "github:github.com"],
+      "served_paths": {
+        "github:github.com": null,
+        "azure-devops:dev.azure.com": ["contoso", "Fabrikam/web"]
+      },
+      "entries": [
+        {
+          "type": "azure-devops",
+          "url": "https://dev.azure.com/contoso/anything/_git/repo"
+        },
+        {
+          "type": "azure-devops",
+          "url": "https://dev.azure.com/fabrikam/web/_git/site"
+        },
+        {
+          "type": "azure-devops",
+          "url": "https://dev.azure.com/Fabrikam/Web/_git/Cased"
+        },
+        {
+          "type": "azure-devops",
+          "url": "https://dev.azure.com/fabrikam/api/_git/svc"
+        },
+        {
+          "type": "azure-devops",
+          "url": "https://dev.azure.com/fabrikam/web-old/_git/x"
+        },
+        {
+          "type": "azure-devops",
+          "url": "https://dev.azure.com/contosox/proj/_git/repo"
+        }
+      ],
+      "broker": [
+        "azure-devops:dev.azure.com/contoso/anything/repo",
+        "azure-devops:dev.azure.com/fabrikam/web/cased",
+        "azure-devops:dev.azure.com/fabrikam/web/site"
+      ],
+      "gateway": [
+        "azure-devops:dev.azure.com/contoso/anything/repo",
+        "azure-devops:dev.azure.com/fabrikam/web/cased",
+        "azure-devops:dev.azure.com/fabrikam/web/site"
+      ]
+    },
+    {
+      "name": "an empty allowedPaths is the whole host, as GitHub is",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "gitlab",
+          "host": "gitlab.example.com",
+          "tokenPath": "/var/run/forge-credentials/gitlab/token",
+          "allowedPaths": []
+        }
+      ],
+      "github_host": "github.com",
+      "served": ["github:github.com", "gitlab:gitlab.example.com"],
+      "served_paths": {
+        "github:github.com": null,
+        "gitlab:gitlab.example.com": null
+      },
+      "entries": [
+        {
+          "type": "github",
+          "url": "https://github.com/anyone/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/anyone/infra"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/deep/sub/group/proj"
+        }
+      ],
+      "broker": [
+        "github:github.com/anyone/app",
+        "gitlab:gitlab.example.com/anyone/infra",
+        "gitlab:gitlab.example.com/deep/sub/group/proj"
+      ],
+      "gateway": [
+        "github:github.com/anyone/app",
+        "gitlab:gitlab.example.com/anyone/infra",
+        "gitlab:gitlab.example.com/deep/sub/group/proj"
+      ]
     }
   ]
 }

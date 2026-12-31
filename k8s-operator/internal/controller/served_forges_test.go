@@ -156,3 +156,162 @@ func TestTheGitopsStateConfigMapCarriesServedForgesForAPlannerAlone(t *testing.T
 		t.Error("an install with the curator off carries served_forges")
 	}
 }
+
+// TestServedForgePathsMatchTheSharedRows holds servedForgePathsJSON to the
+// served_paths column of tests/data/served_forge_keys.json, for the forge
+// configuration of each row: each forge's allowedPaths as the broker is
+// handed them, or null. The broker's parse is held to the same rows'
+// broker column (agents/platform/scripts/test_credential_proxy.py), and the
+// gateway reads the value back to the gateway column.
+func TestServedForgePathsMatchTheSharedRows(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "tests", "data", "served_forge_keys.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases []struct {
+			Name   string                      `json:"name"`
+			Forges []agentv1alpha1.BrokerForge `json:"forges"`
+			Paths  map[string][]string         `json:"served_paths"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	checked, restricted := 0, 0
+	for _, c := range doc.Cases {
+		if c.Paths == nil {
+			continue
+		}
+		want, _ := json.Marshal(c.Paths)
+		if got := servedForgePathsJSON(c.Forges); got != string(want) {
+			t.Errorf("%s: servedForgePathsJSON = %s, want %s", c.Name, got, want)
+		}
+		for _, paths := range c.Paths {
+			if paths != nil {
+				restricted++
+			}
+		}
+		checked++
+	}
+	if checked < 9 || restricted < 8 {
+		t.Fatalf("%d rows with a served_paths value (%d restricted forges), want the whole table", checked, restricted)
+	}
+}
+
+// Every forge servedForgesJSON names has a served_forge_paths entry, null
+// where it carries no allowedPaths, and a second forge at an entry keeps the
+// first's.
+func TestServedForgePathsJSON(t *testing.T) {
+	for name, c := range map[string]struct {
+		forges []agentv1alpha1.BrokerForge
+		want   string
+	}{
+		"no configuration": {nil, `{"github:github.com":null}`},
+		"an empty allowedPaths": {[]agentv1alpha1.BrokerForge{
+			{Provider: "github", Host: "ghe.example.com"},
+			{Provider: "gitlab", Host: "gitlab.example.com", AllowedPaths: []string{}},
+		}, `{"github:ghe.example.com":null,"gitlab:gitlab.example.com":null}`},
+		"handed as written, keys sorted and folded": {[]agentv1alpha1.BrokerForge{
+			{Provider: "github", Host: "github.com"},
+			{Provider: " GitLab ", Host: "GitLab.Example.com", AllowedPaths: []string{"Zeta/sub", "acme"}},
+			{Provider: "gitlab", Host: "gitlab.example.com", AllowedPaths: []string{"second"}},
+			{Provider: "bitbucket", Host: "bitbucket.org", AllowedPaths: []string{"acme"}},
+		}, `{"bitbucket:bitbucket.org":["acme"],"github:github.com":null,"gitlab:gitlab.example.com":["Zeta/sub","acme"]}`},
+	} {
+		if got := servedForgePathsJSON(c.forges); got != c.want {
+			t.Errorf("%s: servedForgePathsJSON = %s, want %s", name, got, c.want)
+		}
+	}
+}
+
+// The operator owns served_forge_paths as it owns served_forges: written
+// from the forge configuration the broker is handed while the gateway runs
+// the project recall, put back after an administrator's edit or removal, and
+// removed when the recall stops.
+func TestReconcileGitopsStateServedForgePaths(t *testing.T) {
+	scheme := setupScheme()
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	r := &PlatformAgentReconciler{Client: fakeClient, Scheme: scheme, Recorder: record.NewFakeRecorder(8)}
+	ctx := context.Background()
+	t.Setenv(a2aCuratorEnvVar, "true")
+	agent := gitlabAgent("gitlab-token")
+	agent.ObjectMeta = metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"}
+	agent.Spec.ProjectPlanner = &agentv1alpha1.ProjectPlannerSpec{Profile: "project-planner"}
+	cmKey := client.ObjectKey{Name: "test-agent-gitops-state", Namespace: "test-ns"}
+	get := func() *corev1.ConfigMap {
+		t.Helper()
+		var cm corev1.ConfigMap
+		if err := fakeClient.Get(ctx, cmKey, &cm); err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		return &cm
+	}
+	reconcile := func() {
+		t.Helper()
+		if err := r.reconcileGitopsStateConfigMap(ctx, agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := servedForgePathsJSON(brokerForges(agent))
+	var parsed map[string][]string
+	if err := json.Unmarshal([]byte(want), &parsed); err != nil || len(parsed["gitlab:gitlab.com"]) == 0 || parsed["github:github.com"] != nil {
+		t.Fatalf("the fixture's value %s (%v) restricts no GitLab path, or restricts GitHub", want, err)
+	}
+
+	reconcile()
+	if got := get().Data[gitopsStateServedForgePathsKey]; got != want {
+		t.Errorf("created with served_forge_paths = %q, want %s", got, want)
+	}
+	// An administrator's edit, wider or narrower, is put back.
+	for _, edit := range []string{`{"github:github.com":null,"gitlab:gitlab.com":null}`, `{}`, `junk`} {
+		cm := get()
+		cm.Data[gitopsStateServedForgePathsKey] = edit
+		if err := fakeClient.Update(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		reconcile()
+		if got := get().Data[gitopsStateServedForgePathsKey]; got != want {
+			t.Errorf("after an edit to %s, served_forge_paths = %q, want %s", edit, got, want)
+		}
+	}
+	cm := get()
+	delete(cm.Data, gitopsStateServedForgePathsKey)
+	if err := fakeClient.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if got := get().Data[gitopsStateServedForgePathsKey]; got != want {
+		t.Errorf("after the key was removed, served_forge_paths = %q, want %s", got, want)
+	}
+	// No GitLab credential: the broker gets no configuration, github.com alone.
+	agent.Spec.Integration.Forges[1].CredentialsRef = nil
+	reconcile()
+	if got := get().Data[gitopsStateServedForgePathsKey]; got != `{"github:github.com":null}` {
+		t.Errorf("with no GitLab credential, served_forge_paths = %q, want github.com alone", got)
+	}
+	// With no planner the gateway reads nothing, and the key goes.
+	agent.Spec.ProjectPlanner = nil
+	reconcile()
+	if got, ok := get().Data[gitopsStateServedForgePathsKey]; ok {
+		t.Errorf("with no planner, served_forge_paths = %q, want no key", got)
+	}
+}
+
+// A gitops-state ConfigMap created for a planner install is seeded with
+// served_forge_paths, and one for any other install isn't.
+func TestTheGitopsStateConfigMapCarriesServedForgePathsForAPlannerAlone(t *testing.T) {
+	t.Setenv(a2aCuratorEnvVar, "true")
+	agent := gitlabAgent("gitlab-token")
+	if _, ok := buildGitopsStateConfigMap(agent).Data[gitopsStateServedForgePathsKey]; ok {
+		t.Error("an install with no planner carries served_forge_paths")
+	}
+	agent.Spec.ProjectPlanner = &agentv1alpha1.ProjectPlannerSpec{Profile: "project-planner"}
+	if got, want := buildGitopsStateConfigMap(agent).Data[gitopsStateServedForgePathsKey], servedForgePathsJSON(brokerForges(agent)); got != want || got == "" {
+		t.Errorf("served_forge_paths = %q, want %s", got, want)
+	}
+	t.Setenv(a2aCuratorEnvVar, "false")
+	if _, ok := buildGitopsStateConfigMap(agent).Data[gitopsStateServedForgePathsKey]; ok {
+		t.Error("an install with the curator off carries served_forge_paths")
+	}
+}

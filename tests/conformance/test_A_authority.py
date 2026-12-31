@@ -12520,7 +12520,17 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # serves, the only keys its gate matches.
         self.assertIn("served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n", managed_reader)
         self.assertLess(managed_reader.index("served, err := configuredServedForges(host)"), managed_reader.index("readFileViaRoot(managedPath)"))
-        self.assertTrue(managed_reader.endswith("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil"))
+        # ...and its path is inside that forge's allowed paths, which the
+        # forge's parse refuses outside of (served_forge_paths). The value is
+        # read before the list too, and an unreadable one is an error.
+        paths_read = "paths, err := configuredServedForgePaths()\n\tif err != nil {\n\t\treturn nil, err\n\t}\n"
+        self.assertIn(paths_read, managed_reader)
+        self.assertLess(managed_reader.index(paths_read), managed_reader.index("readFileViaRoot(managedPath)"))
+        self.assertTrue(managed_reader.endswith("\treturn slices.DeleteFunc(keys, func(key string) bool {\n"
+                                                "\t\treturn !served[repoKeyForge(key)] || !servedForgePathAllows(paths, key)\n\t}), nil"))
+        self.assertIn(paths_read, project)
+        self.assertLess(project.index(paths_read), project.index("readFileViaRoot(projectPath)"))
+        self.assertIn("return slices.DeleteFunc(slugs, func(slug string) bool { return !servedForgePathAllows(paths, GitHubRepoKey(slug)) }), nil", project)
         served_src = (h.REPO_ROOT / "a2a/memory/served_forges.go").read_text()
         served_fn = self._go_body(served_src, "func configuredServedForges(")
         # With no key, GitHub at the install's host alone; any other read
@@ -12528,6 +12538,20 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("if errors.Is(err, fs.ErrNotExist) {\n\t\t\treturn map[string]bool{githubRepoType + \":\" + installHost: true}, nil\n\t\t}\n\t\treturn nil, err", served_fn)
         parse_served = self._go_body(served_src, "func parseServedForges(")
         self.assertIn("if !servedForgeRE.MatchString(entry) {\n\t\t\treturn nil, errServedForgesShape", parse_served)
+        paths_fn = self._go_body(served_src, "func configuredServedForgePaths(")
+        # With no key, no path restriction (nil); any other read failure, or
+        # a value outside the operator's shape, is an error.
+        self.assertIn("if errors.Is(err, fs.ErrNotExist) {\n\t\t\treturn nil, nil\n\t\t}\n\t\treturn nil, err", paths_fn)
+        parse_paths = self._go_body(served_src, "func parseServedForgePaths(")
+        self.assertIn("if !servedForgeRE.MatchString(forge) {\n\t\t\treturn nil, errServedForgePathsShape", parse_paths)
+        self.assertIn("if err := json.Unmarshal(value, &paths); err != nil || slices.Contains(paths, nil) {\n\t\t\treturn nil, errServedForgePathsShape", parse_paths)
+        allows = self._go_body(served_src, "func servedForgePathAllows(")
+        # Segment by segment, never as a string prefix, and a forge the value
+        # doesn't name admits nothing.
+        self.assertIn("if len(prefix) <= len(segments) && slices.Equal(segments[:len(prefix)], prefix) {", allows)
+        self.assertIn("rule, ok := rules[repoKeyForge(key)]\n\tif !ok {\n\t\treturn false", allows)
+        self.assertIn("func TestServedForgePathsOutsideTheShapeIsAnError(", (h.REPO_ROOT / "a2a/memory/served_forges_test.go").read_text())
+        self.assertIn("func TestServedForgePathsMatchTheSharedRows(", (h.REPO_ROOT / "k8s-operator/internal/controller/served_forges_test.go").read_text())
         self.assertIn("func TestServedForgesMatchTheSharedRows(", (h.REPO_ROOT / "a2a/memory/served_forges_test.go").read_text())
         self.assertIn("func TestServedForgesMatchTheSharedRows(", (h.REPO_ROOT / "k8s-operator/internal/controller/served_forges_test.go").read_text())
         self.assertIn("def test_the_gate_admits_the_broker_column_of_the_served_forges_table(",
@@ -12536,8 +12560,11 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # broker is handed, and puts back an administrator's edit to it.
         planner_src = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
         self.assertIn("return servedForgesJSON(brokerForges(agent)), true", self._go_body(planner_src, "func declaredServedForges("))
+        self.assertIn("return servedForgePathsJSON(brokerForges(agent)), true", self._go_body(planner_src, "func declaredServedForgePaths("))
         controller = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_controller.go").read_text()
         self.assertIn("if haveForges, present := found.Data[gitopsStateServedForgesKey]; present != wantForgesPresent || haveForges != wantForges {",
+                      self._go_body(controller, "func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap("))
+        self.assertIn("if havePaths, present := found.Data[gitopsStateServedForgePathsKey]; present != wantPathsPresent || havePaths != wantPaths {",
                       self._go_body(controller, "func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap("))
         managed = self._go_body(client, "func parseManagedReposStrict(")
         self.assertIn("entries, err := parseRepoListShape(raw, errManagedReposShape)\n\tif err != nil {\n\t\treturn nil, err", managed)
@@ -12559,7 +12586,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
                       "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n"
                       "\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n"
-                      "\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n",
+                      "\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n"
+                      "\t\t\t\t{Key: gitopsStateServedForgePathsKey, Path: gitopsStateServedForgePathsKey},\n",
                       self._go_body(planner, "func withGatewayProjectRecall("))
         self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
         self.assertNotIn("Results", asker)

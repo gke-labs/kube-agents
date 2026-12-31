@@ -15,8 +15,9 @@ import (
 // is fail-closed only for that entry: under the rule that a ref counts when
 // exactly one listed repository has its path, a second repository the gateway
 // leaves out (a spelling it doesn't key, a forge it doesn't count as served,
-// or a forge the broker may serve while the operator writes no served_forges
-// key) still leaves it unknown which one a record cites. The gateway counts
+// a path outside its forge's allowed paths, or a forge the broker may serve
+// while the operator writes no served_forges key) still leaves it unknown
+// which one a record cites. The gateway counts
 // each shadow toward that ambiguity and never toward admission.
 //
 // Host is lower-cased, or "" when it can't be told (any host). Path is the

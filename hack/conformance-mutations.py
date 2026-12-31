@@ -3575,7 +3575,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-managed-key-unserved-forge-counted",
         "a2a/memory/project_query_client.go",
-        ("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil", "\treturn keys, nil"),
+        ("\t\treturn !served[repoKeyForge(key)] || !servedForgePathAllows(paths, key)\n",
+         "\t\treturn !servedForgePathAllows(paths, key)\n"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "count every managed key, whatever forge it names -- an entry typed "
         "for a forge the install doesn't serve, or at a host its forge isn't "
@@ -3646,6 +3647,35 @@ MUTATIONS: list[Mutation] = [
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "leave served_forges out of the gateway's mount -- the gateway then "
         "counts GitHub alone, and no other forge's repository attaches",
+    ),
+    Mutation(
+        "A3-served-forge-paths-filter-dropped",
+        "a2a/memory/project_query_client.go",
+        ("\t\treturn !served[repoKeyForge(key)] || !servedForgePathAllows(paths, key)\n",
+         "\t\treturn !served[repoKeyForge(key)]\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a managed entry outside its forge's allowedPaths -- the "
+        "broker's parse refuses it, so a hostless source the gateway admits "
+        "on it names a repository the planner can't read",
+    ),
+    Mutation(
+        "A3-served-forge-paths-string-prefix",
+        "a2a/memory/served_forges.go",
+        ("\t\tif len(prefix) <= len(segments) && slices.Equal(segments[:len(prefix)], prefix) {\n",
+         "\t\tif strings.HasPrefix(strings.Join(segments, \"/\"), strings.Join(prefix, \"/\")) {\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "match an allowed path as a string prefix -- acme/infra-secret then "
+        "counts under acme/infra, which the broker compares segment by "
+        "segment and refuses",
+    ),
+    Mutation(
+        "A3-served-forge-paths-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateServedForgePathsKey, Path: gitopsStateServedForgePathsKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave served_forge_paths out of the gateway's mount -- the gateway "
+        "then reads no path restriction and counts entries the broker's "
+        "parse refuses",
     ),
     Mutation(
         "A3-served-forges-admin-edit-kept",

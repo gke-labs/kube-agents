@@ -113,6 +113,15 @@ const (
 	// handed (servedForgesJSON), only while the gateway runs that recall, and
 	// removes it otherwise.
 	gitopsStateServedForgesKey = "served_forges"
+	// gitopsStateServedForgePathsKey is each served forge's allowed paths, as
+	// a JSON object keyed by the "<provider>:<host>" strings served_forges
+	// holds: the forge's allowedPaths as the broker is handed them, or null
+	// for a forge with none (GitHub, or an empty list), which the broker
+	// reads as the whole host. The broker's parse refuses a repository
+	// outside them, so the gateway's project recall reads it to count only
+	// repositories the broker would act on. Written, re-asserted and removed
+	// exactly as served_forges is (servedForgePathsJSON).
+	gitopsStateServedForgePathsKey = "served_forge_paths"
 	// gitopsStateGitOpsRepoKey is the repository with role gitops, as one
 	// managed_repos entry ({"type", "url"}). The operator writes it only when
 	// exactly one repository has that role, and removes it when none has or
@@ -2879,6 +2888,22 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 			delete(found.Data, gitopsStateServedForgesKey)
 		}
 		logger.Info("updating the served forges key in the gitops state ConfigMap", "present", wantForgesPresent)
+		updated = true
+	}
+	// The served forge paths key is written from the same forge
+	// configuration, under the same rule, and an edit of it is put back the
+	// same way.
+	wantPaths, wantPathsPresent := declaredServedForgePaths(agent)
+	if havePaths, present := found.Data[gitopsStateServedForgePathsKey]; present != wantPathsPresent || havePaths != wantPaths {
+		if found.Data == nil {
+			found.Data = map[string]string{}
+		}
+		if wantPathsPresent {
+			found.Data[gitopsStateServedForgePathsKey] = wantPaths
+		} else {
+			delete(found.Data, gitopsStateServedForgePathsKey)
+		}
+		logger.Info("updating the served forge paths key in the gitops state ConfigMap", "present", wantPathsPresent)
 		updated = true
 	}
 	// The GitOps repository key is the operator's alone too: written from
