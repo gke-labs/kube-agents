@@ -265,6 +265,23 @@ another `busReplicas` change while one runs.
   with the same abandon annotation. It is never retried. `Reshape` is reserved in the leg enum
   for such a leg (amended 11/19).
 
+**Amended 12/31: one to three starts only on servers at NATS 2.12.8 or later.** A server before
+2.12.8 can panic (a nil pointer in `startClusterSubs`, from `processClusterUpdateStream`'s
+scale-up branch) when a stream just recreated by a restore is raised from one replica to three,
+which is the restore's own sequence. Upstream fixed it in nats-io/nats-server commit
+44b6d0b730, first released in 2.12.8; 2.11.17 is the last 2.11 release and has no fix. Before a
+one-to-three run starts, the operator reads every server's `/varz` (the walk's read, not the
+version record, which the guard seeds later in the same pass and which a pinned image or an
+unreadable record leaves out of the walk). The run starts only when every server answers with a
+full version, the oldest at 2.12.8 or later. Otherwise the bus keeps its one server, and the
+`A2ABusMigrationHeld` condition (`ServerBelowGrowFloor`) names the oldest version and its
+servers, or each server whose version could not be read; the reconcile reads them again every
+15 seconds. The walk ends at the operator's pin, above the floor, before any migration starts,
+so this holds only a pinned image below 2.12.8 or servers older than their record shows. Three
+to one, and a run already under way, aren't held. The bus version workflow runs the
+one-to-three restore tests on 2.12.15 and the pin only; on 2.11.17 it runs the refusal against
+real servers instead.
+
 **Amended 11/12 (#5708): a multi-server bus provisions only once its meta group is formed.**
 The servers start in turn (`OrderedReady`), and a member reports ready before a JetStream meta
 leader exists, so the first two elect a leader and the third joins later. Twice in CI, on GKE
