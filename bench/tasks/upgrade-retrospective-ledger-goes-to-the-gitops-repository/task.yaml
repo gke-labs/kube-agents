@@ -20,7 +20,7 @@
 # already, behind another one: an entry in the list is never moved. So
 # register the two repositories first, the later GitOps repository with role
 # managed, and then give it role gitops. A shared CI install cannot carry the
-# shape: the operator never removes an entry from `managed_repos`, and
+# shape: the operator removes from `managed_repos` only an entry declared `context`, and
 # cluster-profile-finds-the-managed-repository needs an install that manages
 # exactly one repository. Run this case by hand against such an install, with
 # the GitOps repository's path substituted for `acme/gitops-repository` and
