@@ -716,6 +716,202 @@
       "type": "github",
       "url": "https://[v2.ghe.example.com]/test-org/infra",
       "key": "github:v2.ghe.example.com/test-org/infra"
+    },
+    {
+      "name": "azure-devops canonical",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/myproj/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops /_git/ before the repository",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/myproj/_git/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops /_git/ and a query",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/myproj/_git/infra?version=GBmain",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops /_git/, mixed case and .git",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://Dev.Azure.com/MyOrg/MyProj/_git/Infra.git",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops /_git/ and userinfo",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://myorg@dev.azure.com/myorg/myproj/_git/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops /_git/ in an scp remote",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "git@dev.azure.com:myorg/myproj/_git/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops default repository of a project",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/_git/myproj",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/myproj"
+    },
+    {
+      "name": "azure-devops default repository, mixed case and a fragment",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/MyOrg/_git/MyProj#readme",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/myproj"
+    },
+    {
+      "name": "azure-devops _GIT in capitals stays",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/myproj/_GIT/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/_git/infra"
+    },
+    {
+      "name": "azure-devops /_git/ in a longer path stays",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/myproj/_git/infra/extra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/_git/infra/extra"
+    },
+    {
+      "name": "azure-devops /_git/ twice loses one",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://dev.azure.com/myorg/_git/_git/infra",
+      "key": "azure-devops:dev.azure.com/myorg/_git/infra"
+    },
+    {
+      "name": "azure-devops bare host path",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "dev.azure.com/myorg/myproj/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops bare host path with /_git/",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "dev.azure.com/myorg/myproj/_git/infra",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "azure-devops bare host path, default repository in mixed case",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "DEV.Azure.com/myorg/_git/myproj",
+      "key": "azure-devops:dev.azure.com/myorg/myproj/myproj"
+    },
+    {
+      "name": "azure-devops bare path without a host",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "myorg/myproj/_git/infra",
+      "key": ""
+    },
+    {
+      "name": "azure-devops server /_git/ and a query",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://ado.example.com/DefaultCollection/myproj/_git/infra?version=GBmain",
+      "key": "azure-devops:ado.example.com/defaultcollection/myproj/infra"
+    },
+    {
+      "name": "azure-devops server default repository of a project",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://ado.example.com/DefaultCollection/_git/myproj",
+      "key": "azure-devops:ado.example.com/defaultcollection/myproj/myproj"
+    },
+    {
+      "name": "azure-devops server /_git/ in an scp remote",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "git@ado.example.com:DefaultCollection/myproj/_git/infra",
+      "key": "azure-devops:ado.example.com/defaultcollection/myproj/infra"
+    },
+    {
+      "name": "azure-devops server /tfs/ prefix with a project's default repository",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://ado.example.com:8080/tfs/DefaultCollection/_git/myproj",
+      "key": "azure-devops:ado.example.com/tfs/defaultcollection/myproj"
+    },
+    {
+      "name": "azure-devops server /tfs/ prefix before /_git/ stays",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://ado.example.com/tfs/DefaultCollection/myproj/_git/infra",
+      "key": "azure-devops:ado.example.com/tfs/defaultcollection/myproj/_git/infra"
+    },
+    {
+      "name": "azure-devops server bare host path",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "ado.example.com/DefaultCollection/myproj/_git/infra",
+      "key": ""
+    },
+    {
+      "name": "azure-devops visualstudio.com host reads as a server",
+      "githubHost": "",
+      "type": "azure-devops",
+      "url": "https://myorg.visualstudio.com/myproj/_git/infra",
+      "key": "azure-devops:myorg.visualstudio.com/myproj/infra/infra"
+    },
+    {
+      "name": "azure-devops type in another case on a server keeps /_git/",
+      "githubHost": "",
+      "type": "Azure-DevOps",
+      "url": "https://ado.example.com/DefaultCollection/myproj/_git/infra",
+      "key": "Azure-DevOps:ado.example.com/defaultcollection/myproj/_git/infra"
+    },
+    {
+      "name": "gitlab entry on dev.azure.com loses /_git/",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://dev.azure.com/myorg/myproj/_git/infra",
+      "key": "gitlab:dev.azure.com/myorg/myproj/infra"
+    },
+    {
+      "name": "gitlab entry on its own host keeps /_git/",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "https://gitlab.example.com/group/sub/_git/project",
+      "key": "gitlab:gitlab.example.com/group/sub/_git/project"
+    },
+    {
+      "name": "gitlab bare dev.azure.com path",
+      "githubHost": "",
+      "type": "gitlab",
+      "url": "dev.azure.com/group/project",
+      "key": "gitlab:dev.azure.com/group/project"
+    },
+    {
+      "name": "github bare path whose owner is dev.azure.com",
+      "githubHost": "",
+      "type": "github",
+      "url": "dev.azure.com/infra",
+      "key": ""
+    },
+    {
+      "name": "github enterprise bare path on dev.azure.com",
+      "githubHost": "dev.azure.com",
+      "type": "github",
+      "url": "dev.azure.com/test-org/infra",
+      "key": "github:dev.azure.com/test-org/infra"
     }
   ]
 }

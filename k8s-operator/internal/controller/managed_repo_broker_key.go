@@ -68,6 +68,16 @@ const (
 	// brokerKeyMinDepth the fewest segments any forge's repository has.
 	brokerKeyGitHubDepth = 2
 	brokerKeyMinDepth    = 2
+	// brokerKeyAzureGitSegment is the segment Azure DevOps writes into a
+	// clone or web URL, `<org>/<project>/_git/<repo>` or, for a project's
+	// default repository, `<org>/_git/<project>`: repo_ref.py's
+	// AZURE_DEVOPS_GIT_SEGMENT, with the depth of each form and the place of
+	// the segment in it.
+	brokerKeyAzureGitSegment       = "_git"
+	brokerKeyAzureGitDepth         = 4
+	brokerKeyAzureGitIndex         = 2
+	brokerKeyAzureDefaultRepoDepth = 3
+	brokerKeyAzureDefaultRepoIndex = 1
 	// brokerKeyKelvin is the one character outside ASCII that Python's
 	// str.lower() turns into an ASCII letter. Go's strings.ToLower turns
 	// more of them into ASCII (U+0130 to "i"), so the fold is written out.
@@ -95,7 +105,9 @@ var (
 	brokerKeyTraversal = map[string]bool{".": true, "..": true, brokerKeyGitSuffix: true}
 	// brokerKeyKnownHosts are repo_ref.py KNOWN_HOSTS, the hosts a schemeless
 	// path may name, and brokerKeyGitHubHosts its GITHUB_HOSTS.
-	brokerKeyKnownHosts  = map[string]bool{agentv1alpha1.DefaultGitHubHost: true, gitLabCanonicalHost: true, bitbucketCloudHost: true}
+	brokerKeyKnownHosts = map[string]bool{
+		agentv1alpha1.DefaultGitHubHost: true, gitLabCanonicalHost: true, bitbucketCloudHost: true, agentv1alpha1.DefaultAzureDevOpsHost: true,
+	}
 	brokerKeyGitHubHosts = map[string]bool{agentv1alpha1.DefaultGitHubHost: true, gitHubWWWHost: true, gitHubSSHHost: true}
 )
 
@@ -144,6 +156,24 @@ func brokerTrimPath(path string) string {
 		path = name
 	}
 	return strings.Trim(path, brokerKeyPathSeparator)
+}
+
+// brokerAzureDevOpsGitPath is repo_ref.py normalize_azure_devops_git_path:
+// `<org>/<project>/_git/<repo>` is `<org>/<project>/<repo>`, and
+// `<org>/_git/<project>` is `<org>/<project>/<project>`. A path of any other
+// depth, or with `_git` elsewhere or in another case, stays as it is.
+func brokerAzureDevOpsGitPath(path string) string {
+	segments := strings.Split(path, brokerKeyPathSeparator)
+	switch {
+	case len(segments) == brokerKeyAzureGitDepth && segments[brokerKeyAzureGitIndex] == brokerKeyAzureGitSegment:
+		segments = []string{segments[0], segments[1], segments[brokerKeyAzureGitDepth-1]}
+	case len(segments) == brokerKeyAzureDefaultRepoDepth && segments[brokerKeyAzureDefaultRepoIndex] == brokerKeyAzureGitSegment:
+		project := segments[brokerKeyAzureDefaultRepoDepth-1]
+		segments = []string{segments[0], project, project}
+	default:
+		return path
+	}
+	return strings.Join(segments, brokerKeyPathSeparator)
 }
 
 // brokerNetlocHost is the host Python's urlsplit reads from the part of a URL
@@ -204,7 +234,8 @@ func brokerURLHostAndPath(text string) (host, path string, ok bool) {
 
 // brokerParseRepoRef is repo_ref.py parse: a URL in any scheme, an scp-style
 // remote, or a bare path, where a first segment that is a known forge host
-// names that host.
+// names that host. A path on dev.azure.com is read without its `/_git/`
+// (brokerAzureDevOpsGitPath), whatever the entry's type.
 func brokerParseRepoRef(value string) (brokerRepoRef, bool) {
 	text := brokerTrimSpace(value)
 	if text == "" || utf8.RuneCountInString(text) > agentRepoRefMaxLength {
@@ -242,6 +273,9 @@ func brokerParseRepoRef(value string) (brokerRepoRef, bool) {
 			return brokerRepoRef{}, false
 		}
 	}
+	if ref.host == agentv1alpha1.DefaultAzureDevOpsHost {
+		ref.path = brokerAzureDevOpsGitPath(ref.path)
+	}
 	return ref, true
 }
 
@@ -258,7 +292,9 @@ func brokerIsGitHubSlug(value string) bool {
 // false for an entry the gate reads as nothing. It is gitops_workspace.py
 // _repository_keys for one entry: a GitHub entry is keyed on github.com (a
 // bare owner/name included) or on the install's GitHub Enterprise Server
-// host, never both, and any other forge's entry on the host it names.
+// host, never both, and any other forge's entry on the host it names. An
+// azure-devops entry on a host other than dev.azure.com, an Azure DevOps
+// Server, is read without its `/_git/` too (_repo_segments_for_kind).
 func brokerRepoKey(entry agentv1alpha1.ManagedRepoEntry, githubHost string) (string, bool) {
 	kind, url := brokerTrimSpace(entry.Type), brokerTrimSpace(entry.URL)
 	if kind == "" || url == "" {
@@ -272,6 +308,9 @@ func brokerRepoKey(entry agentv1alpha1.ManagedRepoEntry, githubHost string) (str
 	item := ""
 	switch {
 	case kind != agentv1alpha1.GitProviderGitHub:
+		if parsed && kind == agentv1alpha1.GitProviderAzureDevOps && ref.host != "" && ref.host != agentv1alpha1.DefaultAzureDevOpsHost {
+			ref.path = brokerAzureDevOpsGitPath(ref.path)
+		}
 		if parsed && ref.host != "" && len(ref.segments()) >= brokerKeyMinDepth {
 			item = ref.host + brokerKeyPathSeparator + ref.path
 		}

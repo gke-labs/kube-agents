@@ -782,6 +782,92 @@ func TestASpellingOnlyTheBrokerReadsIsTheDeclaredRepository(t *testing.T) {
 	}
 }
 
+// The same on Azure DevOps, whose clone and web URLs hold a `/_git/` the
+// broker reads the repository without: a stored URL with `/_git/` and a
+// `?version=` query, which the operator's own parser refuses, is the declared
+// repository. Declared context, it leaves managed_repos with its Event, and
+// declared managed, the condition does not call it undeclared.
+func TestAnAzureDevOpsURLWithGitSegmentAndQueryIsTheDeclaredRepository(t *testing.T) {
+	if !declaredContextLeavesManagedRepos {
+		t.Skip("declaredContextLeavesManagedRepos is false: nothing is removed")
+	}
+	const spelling = "https://dev.azure.com/myorg/myproj/_git/%s?version=GBmain"
+	azure := func(url string) agentv1alpha1.ManagedRepoEntry {
+		return agentv1alpha1.ManagedRepoEntry{Type: "azure-devops", URL: url}
+	}
+	agent := declaredReposAgent("azure",
+		agentv1alpha1.RepositorySpec{Forge: "ado", Repository: "gitops", Role: agentv1alpha1.RepositoryRoleGitOps},
+		agentv1alpha1.RepositorySpec{Forge: "ado", Repository: "apps", Role: agentv1alpha1.RepositoryRoleManaged},
+		agentv1alpha1.RepositorySpec{Forge: "ado", Repository: "infra", Role: agentv1alpha1.RepositoryRoleContext})
+	agent.Spec.Integration.Forges = []agentv1alpha1.ForgeSpec{{
+		Name: "ado", Provider: "azure-devops", Namespace: "myorg/myproj", CredentialsRef: &agentv1alpha1.ForgeCredentialsRef{Name: "ado-token"},
+	}}
+	stored, err := json.Marshal([]agentv1alpha1.ManagedRepoEntry{
+		azure("https://dev.azure.com/myorg/myproj/gitops"),
+		azure(fmt.Sprintf(spelling, "infra")),
+		azure(fmt.Sprintf(spelling, "apps")),
+		// Read by the broker as another repository: it stays, and is named.
+		azure(fmt.Sprintf(spelling, "infra-v2")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := setupScheme()
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "azure-gitops-state", Namespace: agent.Namespace},
+		Data:       map[string]string{"managed_repos": string(stored)},
+	}
+	recorder := record.NewFakeRecorder(4)
+	r := &PlatformAgentReconciler{
+		Client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, cm).Build(),
+		Scheme:   scheme,
+		Recorder: recorder,
+	}
+	if err := r.reconcileGitopsStateConfigMap(context.Background(), agent); err != nil {
+		t.Fatalf("reconcileGitopsStateConfigMap() = %v", err)
+	}
+	got := &corev1.ConfigMap{}
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(cm), got); err != nil {
+		t.Fatal(err)
+	}
+	if want := `[{"type":"azure-devops","url":"https://dev.azure.com/myorg/myproj/infra"}]`; got.Data["context_repos"] != want {
+		t.Errorf("context_repos = %s, expected %s", got.Data["context_repos"], want)
+	}
+	kept, err := json.Marshal([]agentv1alpha1.ManagedRepoEntry{
+		azure("https://dev.azure.com/myorg/myproj/gitops"),
+		azure(fmt.Sprintf(spelling, "apps")),
+		azure(fmt.Sprintf(spelling, "infra-v2")),
+		// The add path compares as the operator's parser reads, so it seeds
+		// the declared spelling beside the stored one.
+		azure("https://dev.azure.com/myorg/myproj/apps"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Data["managed_repos"] != string(kept) {
+		t.Errorf("managed_repos = %s, expected %s", got.Data["managed_repos"], kept)
+	}
+	select {
+	case event := <-recorder.Events:
+		if !strings.Contains(event, "ManagedRepositoryRemoved") || !strings.Contains(event, "(managed_repos[1])") {
+			t.Errorf("event = %q, expected one ManagedRepositoryRemoved naming managed_repos[1]", event)
+		}
+	default:
+		t.Error("no Event for the removed entry")
+	}
+	// The condition agrees with the removal, before it and after it: only the
+	// entry that is another repository is undeclared.
+	for name, list := range map[string]string{"as stored": string(stored), "as written": got.Data["managed_repos"]} {
+		msg, known := managedReposNotDeclaredMessage(agent, cm.Name, list)
+		if !known || !strings.Contains(msg, "holds 1 managed_repos entry that") {
+			t.Errorf("%s: message = %q, known = %v; expected the one entry the spec does not declare", name, msg, known)
+		}
+	}
+	if msg, _ := managedReposNotDeclaredMessage(agent, cm.Name, got.Data["managed_repos"]); !strings.Contains(msg, ": managed_repos[2]. ") {
+		t.Errorf("message = %q, expected it to name managed_repos[2]", msg)
+	}
+}
+
 // The removal reads every forge's entry as the broker does, on the install's
 // GitHub host, and leaves an entry the broker reads as another repository.
 func TestTheRemovalReadsEachForgeAsTheBrokerDoes(t *testing.T) {
@@ -801,6 +887,14 @@ func TestTheRemovalReadsEachForgeAsTheBrokerDoes(t *testing.T) {
 			stored: `{"type":"gitlab","url":"git+ssh://gitlab.example.com/group/project"}`, wantRemoved: true},
 		{name: "GitHub Enterprise Server, a fragment", githubHost: "ghe.example.com", context: `{"type":"github","url":"https://ghe.example.com/test-org/infra"}`,
 			stored: `{"type":"github","url":"https://ghe.example.com/test-org/infra#readme"}`, wantRemoved: true},
+		{name: "Azure DevOps, /_git/ and a query", context: `{"type":"azure-devops","url":"https://dev.azure.com/myorg/myproj/infra"}`,
+			stored: `{"type":"azure-devops","url":"https://dev.azure.com/myorg/myproj/_git/infra?version=GBmain"}`, wantRemoved: true},
+		{name: "Azure DevOps, a project's default repository without a scheme", context: `{"type":"azure-devops","url":"https://dev.azure.com/myorg/myproj/myproj"}`,
+			stored: `{"type":"azure-devops","url":"dev.azure.com/MyOrg/_git/MyProj"}`, wantRemoved: true},
+		{name: "Azure DevOps Server, /_git/ and a query", context: `{"type":"azure-devops","url":"https://ado.example.com/DefaultCollection/myproj/infra"}`,
+			stored: `{"type":"azure-devops","url":"https://ado.example.com/DefaultCollection/myproj/_git/infra?version=GBmain"}`, wantRemoved: true},
+		{name: "another Azure DevOps repository of the project stays", context: `{"type":"azure-devops","url":"https://dev.azure.com/myorg/myproj/infra"}`,
+			stored: `{"type":"azure-devops","url":"https://dev.azure.com/myorg/myproj/_git/infra-v2?version=GBmain"}`},
 		{name: "the parent of a GitLab subgroup project stays", context: `{"type":"gitlab","url":"https://gitlab.com/group/sub/project"}`,
 			stored: `{"type":"gitlab","url":"https://gitlab.com/group/sub?ref=main"}`},
 		{name: "another type stays", context: `{"type":"gitlab","url":"https://gitlab.com/group/project"}`,
